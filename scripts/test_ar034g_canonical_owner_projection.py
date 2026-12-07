@@ -130,33 +130,6 @@ class CanonicalOwnerProjectionTests(unittest.TestCase):
         self.assertEqual(initial.manifest["ordered_owner_fingerprints"], subsequent.manifest["ordered_owner_fingerprints"])
         self.assertEqual(0, subsequent.manifest["new_owner_count"])
 
-    def test_writer_queues_one_create_for_one_new_owner_key(self) -> None:
-        first = item(1, "抖音视频", fingerprint="a", url="https://example.test/same")
-        second = item(2, "抖音视频", fingerprint="b", url=first.url)
-        stored: list[dict] = []
-        create_payloads: list[list[dict]] = []
-
-        def create(_token: str, _app: str, _table: str, rows: list[dict]) -> int:
-            create_payloads.append(copy.deepcopy(rows))
-            for index, fields in enumerate(rows):
-                stored.append({"record_id": f"created-{index}", "fields": dict(fields)})
-            return len(rows)
-
-        with mock.patch.object(content_sampler, "require_feishu_env", return_value="app"), \
-             mock.patch.object(content_sampler.feishu, "tenant_token", return_value="token"), \
-             mock.patch.object(content_sampler, "list_tables", return_value=[]), \
-             mock.patch.object(content_sampler, "resolve_table_id", return_value="table"), \
-             mock.patch.object(content_sampler, "ensure_content_inbox_fields", return_value=[]), \
-             mock.patch.object(content_sampler, "all_records", side_effect=lambda *_: copy.deepcopy(stored)), \
-             mock.patch.object(content_sampler, "update_record_fields") as update, \
-             mock.patch.object(content_sampler, "batch_create_records", side_effect=create), \
-             mock.patch.object(content_sampler.time, "sleep"):
-            result = content_sampler.write_content_ledger_to_feishu([first, second], RUN_ID)
-        self.assertEqual(1, result["created_records"])
-        self.assertEqual(1, len(create_payloads))
-        self.assertEqual(1, len(create_payloads[0]))
-        self.assertEqual("a", create_payloads[0][0]["内容指纹"])
-        update.assert_not_called()
 
     def test_production_shape_projects_162_to_140(self) -> None:
         items, records = production_shape()
@@ -294,25 +267,6 @@ class CanonicalOwnerProjectionTests(unittest.TestCase):
         self.assertEqual(len(fingerprints), len(set(fingerprints)))
         self.assertTrue(set(fingerprints).issubset(owner_set))
 
-    def test_writer_projects_before_writes_and_same_run_owners_are_noop(self) -> None:
-        items, records = production_shape()
-        updates: list[tuple[str, dict]] = []
-        posts: list[dict] = []
-        with mock.patch.object(content_sampler, "require_feishu_env", return_value="app"), \
-             mock.patch.object(content_sampler.feishu, "tenant_token", return_value="token"), \
-             mock.patch.object(content_sampler, "list_tables", return_value=[]), \
-             mock.patch.object(content_sampler, "resolve_table_id", return_value="table"), \
-             mock.patch.object(content_sampler, "ensure_content_inbox_fields", return_value=[]), \
-             mock.patch.object(content_sampler, "all_records", side_effect=[records, records]), \
-             mock.patch.object(content_sampler, "update_record_fields", side_effect=lambda _t, _a, _b, rid, fields: updates.append((rid, fields))), \
-             mock.patch.object(content_sampler, "batch_create_records", side_effect=lambda _t, _a, _b, rows: posts.extend(rows) or len(rows)), \
-             mock.patch.object(content_sampler.time, "sleep"):
-            result = content_sampler.write_content_ledger_to_feishu(items, RUN_ID)
-        self.assertEqual(140, result["owner_projection"]["unique_owner_count"])
-        self.assertTrue(result["write_plan"]["complete_before_first_business_write"])
-        self.assertEqual(0, result["write_plan"]["update_count"])
-        self.assertEqual([], updates)
-        self.assertEqual([], posts)
 
     def test_owner_projection_has_no_public_recovery_surface(self) -> None:
         source = Path(owners.__file__).read_text(encoding="utf-8")

@@ -12,8 +12,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import editorial_skill_runner as runner
-import feishu_topic_decision_card as card
-import push_today10_to_feishu as topic_writer
 import persona_reference_builder as persona
 import persona_counterfactual_audit as persona_audit
 import build_persona_counterfactual_evidence as counterfactual_builder
@@ -26,7 +24,6 @@ import topic_editorial_state_machine as machine
 import trusted_exact_source_adapter as exact_adapter
 import trusted_exact_source_evidence as exact_evidence
 import validate_ar020d_visible_closure as visible_closure
-import write_ar020d_visible_retest as visible_retest_writer
 
 
 def decision(index: int, action: str = "生成脚本包") -> dict:
@@ -261,16 +258,6 @@ class ResearchContractTests(unittest.TestCase):
             with self.assertRaisesRegex(research.ContractError, "literal substring"):
                 research.validate_source_open(candidate, {**valid, "content_evidence": [{"evidence_id": "src-1", "text": "Absent literal excerpt long enough to be checked"}]})
 
-    def test_writer_does_not_cross_fill_source_owned_fields(self) -> None:
-        mapped = topic_writer.map_row({
-            "选题命题": "Topic", "来源标题": "legacy title", "来源内容": "legacy body",
-            "原始来源摘录": "legacy excerpt", "原始来源标题": "", "原始发布文案": "",
-            "研究摘要": "", "受众钩子": "", "主编判断摘要": "public summary",
-        }, 1, "2026-07-13", "run")
-        self.assertEqual(mapped["原始来源标题"], "")
-        self.assertEqual(mapped["原始发布文案"], "")
-        self.assertEqual(mapped["研究摘要"], "")
-        self.assertEqual(mapped["受众钩子"], "")
 
     def test_persona_only_material_claim_is_rejected(self) -> None:
         dossier = {
@@ -490,10 +477,19 @@ class ResearchContractTests(unittest.TestCase):
 
 class PersonaIsolationTests(unittest.TestCase):
     def test_runtime_layers_exclude_experience_archive_and_case_scaffolding(self) -> None:
-        authority = Path("/Users/congcong/Desktop/AI/AI项目/AI账号工作流/00_资料库/04_案例库/我的案例库.docx")
-        if not authority.exists():
-            self.skipTest("private persona authority unavailable")
         with tempfile.TemporaryDirectory() as temp:
+            import zipfile
+            from xml.sax.saxutils import escape
+            authority = Path(temp) / "synthetic-persona.docx"
+            paragraphs = ["1. 你的真实业务现场", "目的：测试目的", "我现在最头疼的事：测试问题",
+                          "我真实想解决：测试目标", "我这个账号不是测试账号", "第3题",
+                          "案例名：隔离案例", "source_situation 隔离内容", "第4题",
+                          "我认为真实项目需要证据，所以选择之前应该先核对实际结果和相关背景。"]
+            xml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' + "".join(
+                f"<w:p><w:r><w:t>{escape(value)}</w:t></w:r></w:p>" for value in paragraphs
+            ) + "</w:body></w:document>"
+            with zipfile.ZipFile(authority, "w") as archive:
+                archive.writestr("word/document.xml", xml)
             manifest = persona.build_bundle(authority, Path(temp))
             facts = json.loads((Path(temp) / "persona_facts.private.json").read_text())
             examples = json.loads((Path(temp) / "judgment_and_style_examples.private.json").read_text())
@@ -541,13 +537,6 @@ class PersonaIsolationTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertGreater(report["max_family_rate"], 0.30)
 
-    def test_douyin_row_and_card_do_not_duplicate_caption_as_title(self) -> None:
-        source = {"platform": "抖音", "exact_title": "完整发布文案", "caption_body": "完整发布文案"}
-        self.assertFalse(source.get("independent_title_verified"))
-        fields = {"选题标题": "建议选题", "原始来源标题": "", "原始发布文案": source["caption_body"]}
-        markdown = card.card_markdown_for_candidate(1, fields)
-        self.assertIn("原始标题：平台未提供独立标题", markdown)
-        self.assertEqual(markdown.count("完整发布文案"), 1)
 
     def test_counterfactual_computes_fact_stability_and_expression_change(self) -> None:
         base = {
@@ -592,277 +581,6 @@ class DynamicRankingTests(unittest.TestCase):
             runner.apply_global_ranking(decisions, outputs)
 
 
-class CardPaginationTests(unittest.TestCase):
-    def test_writer_preserves_evidence_first_visible_fields(self) -> None:
-        row = {
-            "选题命题": "Austin topic",
-            "原始来源标题": "Exact article title",
-            "来源内容": "Long post caption",
-            "来源链接": "https://example.com/article/1",
-            "研究摘要": "What the source establishes",
-            "受众钩子": "Why an unfamiliar viewer cares",
-            "内容结构": "1. conflict 2. evidence 3. decision",
-            "我的切入": "Natural Austin angle",
-            "推荐动作": "生成脚本包",
-            "今日建议级别": "推荐制作",
-        }
-        mapped = topic_writer.map_row(row, 1, "2026-07-12", "run")
-        self.assertEqual(mapped["原始来源标题"], "Exact article title")
-        self.assertEqual(mapped["原始发布文案"], "")
-        self.assertEqual(mapped["研究摘要"], "What the source establishes")
-        self.assertEqual(mapped["受众钩子"], "Why an unfamiliar viewer cares")
-        self.assertEqual(mapped["内容结构"], "1. conflict 2. evidence 3. decision")
-        self.assertEqual(mapped["我的切入"], "Natural Austin angle")
-
-    def records(self, count: int) -> list[dict]:
-        return [{
-            "record_id": f"rec-{index}",
-            "fields": {
-                "选题标题": f"topic-{index}", "原始来源标题": f"source-{index}",
-                "来源链接": f"https://example.com/article/{index}", "研究摘要": "来源事实摘要",
-                "受众钩子": "陌生观众为什么会点", "研究置信度": "中",
-                "内容结构": "1. opening 2. conflict 3. evidence", "我的切入": "Austin 自然角度",
-                "可展示证据": "公开页面中的具体流程截图",
-                "需要补的证据": "无关键缺口",
-                "推荐动作": "生成脚本包", "今日建议级别": "推荐制作", "title_permission": "可发布标题",
-                "是否建议进入制作": "是", "状态": "待判断",
-            },
-        } for index in range(count)]
-
-    def test_recommended_card_accepts_optional_url_and_gap(self) -> None:
-        record = self.records(1)[0]
-        record["fields"]["来源链接"] = ""
-        record["fields"]["需要补的证据"] = ""
-        manifest = card.build_card_pages([record], "run-optional-evidence")
-        markdown = card.card_markdown_for_candidate(1, record["fields"])
-        self.assertEqual(manifest["candidate_count"], 1)
-        self.assertNotIn("精确来源：", markdown)
-        self.assertNotIn("缺口：", markdown)
-        self.assertIn("证据：公开页面中的具体流程截图", markdown)
-
-    def test_recommended_card_preserves_clickable_source_when_present(self) -> None:
-        record = self.records(1)[0]
-        markdown = card.card_markdown_for_candidate(1, record["fields"])
-        self.assertIn(f"]({record['fields']['来源链接']})", markdown)
-
-    def test_recommended_card_requires_each_core_evidence_field(self) -> None:
-        for field in card.EVIDENCE_FIRST_REQUIRED_FIELDS:
-            with self.subTest(field=field):
-                record = self.records(1)[0]
-                record["fields"][field] = ""
-                with self.assertRaisesRegex(ValueError, field):
-                    card.build_card_pages([record], "run-missing-core")
-
-    def test_recommended_card_requires_chinese_summary_and_hook(self) -> None:
-        for field in ("研究摘要", "受众钩子"):
-            with self.subTest(field=field):
-                record = self.records(1)[0]
-                record["fields"][field] = "English only evidence"
-                with self.assertRaisesRegex(ValueError, field):
-                    card.build_card_pages([record], "run-non-chinese")
-
-    def test_observe_candidate_contract_is_unchanged(self) -> None:
-        record = self.records(1)[0]
-        record["fields"].update({"今日建议级别": "暂存观察", "推荐动作": "观察"})
-        for field in (*card.EVIDENCE_FIRST_REQUIRED_FIELDS, "来源链接", "需要补的证据"):
-            record["fields"][field] = ""
-        manifest = card.build_card_pages([record], "run-observe")
-        self.assertEqual(manifest["candidate_count"], 1)
-
-    def test_lossless_pages_for_required_sizes(self) -> None:
-        for count in [0, 1, 3, 7, 12]:
-            with self.subTest(count=count):
-                manifest = card.build_card_pages(self.records(count), "run", page_size=5)
-                self.assertEqual(manifest["candidate_count"], count)
-                self.assertEqual([value for page in manifest["pages"] for value in page["candidate_ids"]], manifest["candidate_ids"])
-                self.assertEqual(len(set(manifest["candidate_ids"])), count)
-
-    def test_pagination_rejects_missing_or_duplicate_ids(self) -> None:
-        missing = self.records(1)
-        missing[0]["record_id"] = ""
-        with self.assertRaisesRegex(ValueError, "requires record_id"):
-            card.build_card_pages(missing, "run")
-        duplicate = self.records(2)
-        duplicate[1]["record_id"] = duplicate[0]["record_id"]
-        with self.assertRaisesRegex(ValueError, "must be unique"):
-            card.build_card_pages(duplicate, "run")
-
-    def test_each_page_uses_a_distinct_message_key(self) -> None:
-        source = Path(inspect.getsourcefile(card) or "").read_text(encoding="utf-8")
-        self.assertIn('message_key=f"page-{page[\'page\']:02d}"', source)
-        self.assertIn("message_key", inspect.signature(card.send_card).parameters)
-
-    def test_unselected_candidates_remain_pending(self) -> None:
-        decisions = card.decisions_from_form({card.ENTER_SCRIPT_PACKAGE_FORM_KEY: ["rec-1"]}, ["rec-1", "rec-2"])
-        self.assertEqual(set(decisions), {"rec-1"})
-        self.assertEqual(decisions["rec-1"]["status"], card.SCRIPT_PACKAGE_READY_STATUS)
-        no_selection = card.decisions_from_form({}, ["rec-1", "rec-2"], force_no_selection=True)
-        self.assertEqual(set(no_selection), {"rec-1", "rec-2"})
-        self.assertTrue(all(item["status"] == card.PAGE_NO_SELECTION_STATUS for item in no_selection.values()))
-
-    def callback_records(self) -> list[dict]:
-        records = self.records(8)
-        for record in records:
-            record["fields"]["运行批次"] = "run-page"
-        records[7]["fields"].update({"推荐动作": "补证据", "title_permission": "内部测试标题", "是否建议进入制作": "否"})
-        return records
-
-    @staticmethod
-    def callback_value(action: str, ids: list[str]) -> dict:
-        return {
-            "action": action,
-            "run_id": "run-page",
-            "candidate_ids": ids,
-            "candidate_snapshots": {record_id: {"run_id": "run-page"} for record_id in ids},
-        }
-
-    def test_page_no_selection_updates_only_explicit_page_ids(self) -> None:
-        records = self.callback_records()
-        writes: list[str] = []
-
-        def fake_request(method: str, path: str, **kwargs):
-            record_id = path.rsplit("/", 1)[-1]
-            writes.append(record_id)
-            next(record for record in records if record["record_id"] == record_id)["fields"].update(kwargs["body"]["fields"])
-            return {"ok": True}
-
-        receipts: set[str] = set()
-        page1 = [f"rec-{index}" for index in range(5)]
-        with mock.patch.object(card, "all_records", return_value=records), \
-             mock.patch.object(card.feishu, "request_json", side_effect=fake_request), \
-             mock.patch.object(card, "remember_receipt") as remember:
-            result = card.process_card_submission(
-                "token", "app", "table", self.callback_value(card.SUBMIT_NO_SELECTION_ACTION, page1), {},
-                write=True, receipts=receipts,
-            )
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["intended_count"], 5)
-        self.assertEqual(result["updated_count"], 5)
-        self.assertEqual(writes, page1)
-        self.assertTrue(all(records[index]["fields"]["状态"] == "不做" for index in range(5)))
-        self.assertTrue(all(records[index]["fields"]["状态"] == "待判断" for index in (5, 6, 7)))
-        remember.assert_called_once()
-
-    def test_normal_submit_updates_only_checked_id(self) -> None:
-        records = self.callback_records()
-        writes: list[str] = []
-        with mock.patch.object(card, "all_records", return_value=records), \
-             mock.patch.object(card.feishu, "request_json", side_effect=lambda method, path, **kwargs: writes.append(path.rsplit("/", 1)[-1]) or {}):
-            result = card.process_card_submission(
-                "token", "app", "table", self.callback_value(card.SUBMIT_SELECTION_ACTION, ["rec-0", "rec-1"]),
-                {card.ENTER_SCRIPT_PACKAGE_FORM_KEY: ["rec-1"]}, write=True,
-            )
-        self.assertTrue(result["ok"])
-        self.assertEqual(writes, ["rec-1"])
-        self.assertEqual(result["candidate_update_count"], 1)
-
-    def test_page_no_selection_empty_or_partial_preflight_writes_nothing_and_can_retry(self) -> None:
-        records = self.callback_records()
-        receipts: set[str] = set()
-        writes: list[str] = []
-        empty = card.process_card_submission(
-            "token", "app", "table", self.callback_value(card.SUBMIT_NO_SELECTION_ACTION, []), {},
-            write=True, receipts=receipts,
-        )
-        self.assertFalse(empty["ok"])
-        self.assertEqual(empty["updated_count"], 0)
-        self.assertFalse(receipts)
-
-        ids = ["rec-0", "rec-1"]
-        value = self.callback_value(card.SUBMIT_NO_SELECTION_ACTION, ids)
-        with mock.patch.object(card, "all_records", return_value=records[:1]), \
-             mock.patch.object(card.feishu, "request_json", side_effect=lambda *args, **kwargs: writes.append("unexpected")), \
-             mock.patch.object(card, "remember_receipt") as remember:
-            failed = card.process_card_submission("token", "app", "table", value, {}, write=True, receipts=receipts)
-            self.assertFalse(failed["ok"])
-            self.assertEqual(failed["reason"], "page_no_selection_preflight_failed")
-            self.assertEqual(writes, [])
-            self.assertFalse(receipts)
-            remember.assert_not_called()
-
-        with mock.patch.object(card, "all_records", return_value=records), \
-             mock.patch.object(card.feishu, "request_json", side_effect=lambda method, path, **kwargs: writes.append(path.rsplit("/", 1)[-1]) or {}), \
-             mock.patch.object(card, "remember_receipt") as remember:
-            retried = card.process_card_submission("token", "app", "table", value, {}, write=True, receipts=receipts)
-            duplicate = card.process_card_submission("token", "app", "table", value, {}, write=True, receipts=receipts)
-        self.assertTrue(retried["ok"])
-        self.assertEqual(writes, ids)
-        self.assertTrue(duplicate["duplicate"])
-        self.assertEqual(duplicate["updated_count"], 0)
-        remember.assert_called_once()
-
-    def test_page_no_selection_run_mismatch_has_zero_writes_and_no_receipt(self) -> None:
-        records = self.callback_records()
-        records[1]["fields"]["运行批次"] = "other-run"
-        writes: list[str] = []
-        receipts: set[str] = set()
-        with mock.patch.object(card, "all_records", return_value=records), \
-             mock.patch.object(card.feishu, "request_json", side_effect=lambda *args, **kwargs: writes.append("unexpected")), \
-             mock.patch.object(card, "remember_receipt") as remember:
-            result = card.process_card_submission(
-                "token", "app", "table", self.callback_value(card.SUBMIT_NO_SELECTION_ACTION, ["rec-0", "rec-1"]), {},
-                write=True, receipts=receipts,
-            )
-        self.assertFalse(result["ok"])
-        self.assertEqual(writes, [])
-        self.assertFalse(receipts)
-        remember.assert_not_called()
-
-    def test_normal_submit_callback_has_no_implicit_unselected_status(self) -> None:
-        payload = card.build_card(self.records(2), "run")
-        serialized = json.dumps(payload, ensure_ascii=False)
-        submit_marker = f'"action": "{card.SUBMIT_SELECTION_ACTION}"'
-        before_no_selection = serialized.split('"action": "submit_no_selection"', 1)[0]
-        self.assertIn(submit_marker, before_no_selection)
-        self.assertNotIn('"unselected_status": "不做"', before_no_selection)
-
-    def test_card_displays_exact_clickable_source_and_research(self) -> None:
-        markdown = card.card_markdown_for_candidate(1, self.records(1)[0]["fields"])
-        self.assertIn("[查看原始文章](https://example.com/article/0)", markdown)
-        self.assertIn("原始标题：source-0", markdown)
-        self.assertIn("来源摘要：来源事实摘要", markdown)
-        self.assertIn("受众钩子：陌生观众为什么会点", markdown)
-        self.assertIn("内容结构：", markdown)
-
-    def test_card_uses_natural_angle_and_page_scoped_reject(self) -> None:
-        record = self.records(1)[0]
-        record["fields"].update({"我的切入": "自然公开判断", "对应方向": "内部分类"})
-        payload = card.build_card([record], "run_20260712_test")
-        serialized = json.dumps(payload, ensure_ascii=False)
-        self.assertIn("Austin 角度：自然公开判断", serialized)
-        self.assertIn("方向分类：内部分类", serialized)
-        self.assertIn("本页都不选", serialized)
-        self.assertIn("只把本页可直接生成的候选标记为不做", serialized)
-        self.assertNotIn("本批都不选", serialized)
-        self.assertNotIn("未识别日期", serialized)
-
-    def test_card_keeps_summary_hook_and_title_caption_distinct(self) -> None:
-        fields = self.records(1)[0]["fields"]
-        fields.update({"原始来源标题": "Article title", "原始发布文案": "Post body", "我的切入": "Public angle"})
-        markdown = card.card_markdown_for_candidate(1, fields)
-        expected = ["精确来源：", "原始标题：", "原始发布文案：", "来源摘要：", "受众钩子：", "Austin 角度：", "内容结构："]
-        self.assertEqual([markdown.index(value) for value in expected], sorted(markdown.index(value) for value in expected))
-
-    def test_topic_writer_lists_every_field_page_before_schema_setup(self) -> None:
-        calls = []
-
-        def fake_request(_method, path, **_kwargs):
-            calls.append(path)
-            if "page_token=next" in path:
-                return {"data": {"items": [{"field_name": "研究置信度"}], "has_more": False}}
-            return {
-                "data": {
-                    "items": [{"field_name": "我的选题标题"}],
-                    "has_more": True,
-                    "page_token": "next",
-                }
-            }
-
-        with mock.patch.object(topic_writer.feishu, "request_json", side_effect=fake_request):
-            fields = topic_writer.list_fields("token", "app", "table")
-        self.assertEqual(set(fields), {"我的选题标题", "研究置信度"})
-        self.assertIn("page_size=500", calls[0])
-        self.assertIn("page_token=next", calls[1])
 
 
 class LegacyCliTests(unittest.TestCase):
@@ -889,16 +607,6 @@ class LegacyCliTests(unittest.TestCase):
 
 
 class VisibleClosureTests(unittest.TestCase):
-    def test_visible_retest_writer_requires_explicit_nonproduction_table(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "Explicit staging"):
-            visible_retest_writer.validate_staging_target("", "", "staging")
-        with self.assertRaisesRegex(RuntimeError, "blocked in production"):
-            visible_retest_writer.validate_staging_target(
-                visible_retest_writer.PRODUCTION_TOPIC_TABLE_ID, "FEISHU_TOPIC_TABLE_ID", "staging"
-            )
-        with self.assertRaisesRegex(RuntimeError, "blocked in production"):
-            visible_retest_writer.validate_staging_target("tbl-test", "FEISHU_TOPIC_TABLE_ID", "production")
-        visible_retest_writer.validate_staging_target("tbl-test", "FEISHU_TOPIC_TABLE_ID", "staging")
 
     def fields(self, title: str, url: str) -> dict[str, str]:
         return {
@@ -927,89 +635,14 @@ class VisibleClosureTests(unittest.TestCase):
         html = f'<a href="{fields["来源链接"]}">查看原始视频</a>'
         return text, html
 
-    def fixture(self) -> tuple[list[dict], list[dict], dict, list[tuple[str, str]]]:
-        fields = self.fields("[AR-020D R7 VISIBLE RETEST] 新标题", "https://www.douyin.com/video/123")
-        expected = [fields]
-        readback = [{"record_id": "rec-new", "fields": dict(fields)}]
-        manifest = card.build_card_pages([{"record_id": "rec-new", "fields": dict(fields)}], "ar020d_r7_visible_retest")
-        return expected, readback, manifest, [self.dom(fields)]
 
-    def test_content_closure_accepts_exact_record_manifest_dom_identity(self) -> None:
-        expected, readback, manifest, dom = self.fixture()
-        result = visible_closure.validate_content_closure(
-            expected, readback, manifest, dom, required_marker="[AR-020D R7 VISIBLE RETEST]"
-        )
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["candidate_ids"], ["rec-new"])
 
-    def test_content_closure_rejects_stale_marker(self) -> None:
-        expected, readback, manifest, dom = self.fixture()
-        dom[0] = (dom[0][0].replace("[AR-020D R7 VISIBLE RETEST]", "[AR-020D R5 TEST]"), dom[0][1])
-        with self.assertRaisesRegex(visible_closure.VisibleClosureError, "required_marker_missing|stale_marker"):
-            visible_closure.validate_content_closure(
-                expected, readback, manifest, dom, required_marker="[AR-020D R7 VISIBLE RETEST]"
-            )
 
-    def test_content_closure_rejects_readback_source_identity_mismatch(self) -> None:
-        expected, readback, manifest, dom = self.fixture()
-        readback[0]["fields"]["来源链接"] = "https://www.douyin.com/video/999"
-        with self.assertRaisesRegex(visible_closure.VisibleClosureError, "来源链接"):
-            visible_closure.validate_content_closure(
-                expected, readback, manifest, dom, required_marker="[AR-020D R7 VISIBLE RETEST]"
-            )
 
-    def test_content_closure_rejects_dom_content_or_order_mismatch(self) -> None:
-        expected, readback, manifest, dom = self.fixture()
-        dom[0] = (dom[0][0].replace("来源事实摘要", "旧摘要"), dom[0][1])
-        with self.assertRaisesRegex(visible_closure.VisibleClosureError, "研究摘要"):
-            visible_closure.validate_content_closure(
-                expected, readback, manifest, dom, required_marker="[AR-020D R7 VISIBLE RETEST]"
-            )
 
-    def test_writer_never_fills_publication_copy_from_excerpt_or_source_content(self) -> None:
-        row = {
-            "选题命题": "Article topic",
-            "原始来源标题": "Exact article title",
-            "原始发布文案": "",
-            "原始来源摘录": "Excerpt must not become publication copy",
-            "来源内容": "Source content must not become publication copy",
-        }
-        mapped = topic_writer.map_row(row, 1, "2026-07-13", "run")
-        self.assertEqual(mapped["原始来源标题"], "Exact article title")
-        self.assertEqual(mapped["原始发布文案"], "")
 
-    def test_card_shows_missing_publication_copy_without_fabricating_source_content(self) -> None:
-        fields = self.fields("Article topic", "https://example.com/article")
-        fields.update({"原始来源标题": "Exact article title", "原始发布文案": "", "来源内容": "Other source text", "原始来源摘录": "Other excerpt"})
-        markdown = card.card_markdown_for_candidate(1, fields)
-        self.assertIn("原始标题：Exact article title", markdown)
-        self.assertIn("原始发布文案：平台未提供独立发布文案", markdown)
-        self.assertNotIn("Other source text", markdown)
-        self.assertNotIn("Other excerpt", markdown)
 
-    def test_original_row_validator_rejects_writer_injected_caption_fallback(self) -> None:
-        original = self.fields("Article topic", "https://example.com/article")
-        original.update({
-            "选题命题": "Article topic", "原始来源标题": "Exact article title",
-            "原始发布文案": "", "来源内容": "Injected fallback",
-        })
-        marker = "[AR-020D R7 SOURCE ID RETEST] "
-        expected = visible_closure.expected_staging_rows_from_original([original], marker)
-        readback_fields = dict(expected[0])
-        readback_fields["原始发布文案"] = "Injected fallback"
-        readback = [{"record_id": "rec-new", "fields": readback_fields}]
-        manifest = card.build_card_pages(readback, "run")
-        dom = [self.dom(readback_fields)]
-        with self.assertRaisesRegex(visible_closure.VisibleClosureError, "原始发布文案"):
-            visible_closure.validate_original_content_closure(
-                [original], readback, manifest, dom, visible_title_marker=marker
-            )
 
-    def test_visible_retest_has_no_fixed_recommendation_count(self) -> None:
-        source = (Path(__file__).resolve().parent / "write_ar020d_visible_retest.py").read_text(encoding="utf-8")
-        self.assertNotIn("len(mapped) != 9", source)
-        self.assertNotIn("created != 9", source)
-        self.assertIn("created != len(mapped)", source)
 
     def test_pm_artifacts_keep_original_title_and_publication_copy_separate(self) -> None:
         row = {
@@ -1067,94 +700,9 @@ class VisibleClosureTests(unittest.TestCase):
         }
         self.assertEqual(machine.source_open_candidate(row, 0)["csv_title"], "")
 
-    def test_semantic_zero_fallback_audit_rejects_each_owner_substitution(self) -> None:
-        self.assertEqual(replay.semantic_cross_field_fallback_violations(), [])
-        mutations = [
-            '(row.get("原始来源标题") or row.get("原始发布文案"))',
-            '(row.get("原始发布文案") or row.get("来源内容"))',
-            '(row.get("研究摘要") or row.get("受众钩子"))',
-            '(row.get("受众钩子") or row.get("主编判断摘要"))',
-            '(row.get("主编判断摘要") or row.get("标题思路"))',
-            '(row.get("Austin改写理由") or row.get("标题思路"))',
-            '(row.get("选题命题") or row.get("我的选题标题"))',
-            '(row.get("选题命题") or row.get("可发布标题"))',
-            '(row.get("我的切入") or row.get("locked_natural_austin_angle"))',
-            '(row.get("研究摘要") if row.get("研究摘要") else row.get("主编判断摘要"))',
-            '(row["可发布标题"] or row["选题命题"])',
-        ]
-        for expression in mutations:
-            source = f'def bad(row):\n    return {expression}\n'
-            self.assertTrue(replay.semantic_cross_field_fallback_violations(source), expression)
 
-    def screenshot_fixture(self, temp: Path, count: int = 12) -> tuple[dict, list[dict]]:
-        records = []
-        for index in range(1, count + 1):
-            fields = self.fields(f"候选 {index}", f"https://example.com/{index}")
-            records.append({"record_id": f"rec-{index}", "fields": fields})
-        manifest = card.build_card_pages(records, "run", page_size=5)
-        evidence = []
-        for page in manifest["pages"]:
-            page_index = page["page"]
-            label = f"第 {page_index}/{manifest['page_count']} 页"
-            page_records = records[(page_index - 1) * 5:(page_index - 1) * 5 + len(page["candidate_ids"])]
-            text_lines = [f"今日选题速选 · 2026-07-14 · {label}", "[AR-020D SCREENSHOT RETEST]", label]
-            html_links = []
-            for item_index, record in enumerate(page_records, start=1):
-                fields = record["fields"]
-                text_lines.extend([
-                    f"{item_index}. {fields['选题标题']}", "精确来源：查看原始文章",
-                    f"原始标题：{fields['原始来源标题']}", f"原始发布文案：{fields['原始发布文案']}",
-                    f"来源摘要：{fields['研究摘要']}", f"受众钩子：{fields['受众钩子']}",
-                    f"Austin 角度：{fields['我的切入']}", f"内容结构：{fields['内容结构']}",
-                    f"研究置信度：{fields['研究置信度']}", f"缺口：{fields['需要补的证据']}",
-                ])
-                html_links.append(f'<a href="{fields["来源链接"]}">查看原始文章</a>')
-            text_lines.append("本页都不选")
-            text = "\n".join(text_lines); html = "\n".join(html_links)
-            text_path = temp / f"page{page_index}.txt"; html_path = temp / f"page{page_index}.html"
-            text_path.write_text(text); html_path.write_text(html)
-            for position in ("top", "bottom"):
-                shot = temp / f"page{page_index}_{position}.png"
-                shot.write_bytes(f"png-{page_index}-{position}".encode())
-                evidence.append({
-                    "page_index": page_index, "page_count": manifest["page_count"], "position": position,
-                    "screenshot_path": str(shot), "screenshot_sha256": hashlib.sha256(shot.read_bytes()).hexdigest(),
-                    "dom_text_path": str(text_path), "dom_html_path": str(html_path),
-                    "dom_snapshot_hash": visible_closure.dom_snapshot_hash(text, html),
-                    "first_candidate_id": page["first_candidate_id"],
-                    "first_candidate_title": page["first_candidate_title"],
-                    "viewport_first_candidate_title": page["first_candidate_title"] if position == "top" else "",
-                    "viewport_text": f"今日选题速选 {label} {page['first_candidate_title']}" if position == "top" else "本页都不选",
-                })
-        return manifest, evidence
 
-    def test_screenshot_page_identity_accepts_correct_5_5_2_pages(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            manifest, evidence = self.screenshot_fixture(Path(temp))
-            result = visible_closure.validate_screenshot_page_identity(
-                manifest, evidence, run_marker="[AR-020D SCREENSHOT RETEST]"
-            )
-            self.assertTrue(result["ok"])
-            self.assertEqual([page["candidate_count"] for page in manifest["pages"]], [5, 5, 2])
-            self.assertEqual(manifest["pages"][0]["first_candidate_id"], "rec-1")
-            self.assertEqual(manifest["pages"][2]["first_candidate_id"], "rec-11")
 
-    def test_screenshot_page_identity_rejects_wrong_duplicate_and_mid_card(self) -> None:
-        mutations = [
-            lambda rows: rows[0].update(page_index=3),
-            lambda rows: rows[2].update(screenshot_path=rows[0]["screenshot_path"], screenshot_sha256=rows[0]["screenshot_sha256"]),
-            lambda rows: rows[0].update(first_candidate_id="rec-11"),
-            lambda rows: rows[0].update(viewport_first_candidate_title="候选 2"),
-            lambda rows: rows[0].update(viewport_text="候选 2 的中段内容"),
-        ]
-        for mutate in mutations:
-            with tempfile.TemporaryDirectory() as temp:
-                manifest, evidence = self.screenshot_fixture(Path(temp))
-                mutate(evidence)
-                with self.assertRaises(visible_closure.VisibleClosureError):
-                    visible_closure.validate_screenshot_page_identity(
-                        manifest, evidence, run_marker="[AR-020D SCREENSHOT RETEST]"
-                    )
 
 
 if __name__ == "__main__":

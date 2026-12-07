@@ -12,7 +12,6 @@ import automation_failure_qa
 import canonical_owner_projection
 import content_sampler
 import daily_pipeline
-import push_to_feishu
 import scheduled_flow_preflight
 import url_content_resolver
 
@@ -26,15 +25,8 @@ RUNTIME_FILES = (
     "scripts/douyin_cdp_source_watch_probe.mjs",
     "scripts/wechat_fulltext_provider_probe.py",
     "scripts/automation_failure_qa.py",
-    "scripts/refresh_console_daily.py",
     "scripts/canonical_owner_projection.py",
     "scripts/finalize_daily_pipeline_after_editorial.py",
-    "scripts/push_to_feishu.py",
-    "scripts/push_today10_to_feishu.py",
-    "scripts/verify_today10_feishu_consistency.py",
-    "scripts/run_topic_card_if_fresh.py",
-    "scripts/run_topic_decision_card_session.py",
-    "scripts/feishu_topic_decision_card.py",
 )
 FORBIDDEN_RUNTIME_TEXT = (
     "load_reused_content_ledger",
@@ -82,11 +74,6 @@ class AR043BSinglePathArchitectureTests(unittest.TestCase):
             )),
             (automation_failure_qa, ("optional_warnings",)),
             (daily_pipeline, ("sync_enriched_candidate_mirrors",)),
-            (push_to_feishu, (
-                "record_request_telemetry",
-                "safe_write_feishu_request_telemetry",
-                "write_feishu_request_telemetry",
-            )),
         ):
             for name in names:
                 self.assertFalse(hasattr(module, name), f"{module.__name__}.{name} remains reachable")
@@ -129,12 +116,6 @@ class AR043BSinglePathArchitectureTests(unittest.TestCase):
         self.assertFalse(hasattr(canonical_owner_projection, "main"))
         self.assertFalse(hasattr(canonical_owner_projection, "atomic_json"))
 
-    def test_card_and_finalizer_require_exact_run_artifacts(self) -> None:
-        card = (ROOT / "scripts/run_topic_card_if_fresh.py").read_text(encoding="utf-8")
-        finalizer = (ROOT / "scripts/finalize_daily_pipeline_after_editorial.py").read_text(encoding="utf-8")
-        self.assertIn('RUNS_DIR / pipeline_run_id', card)
-        self.assertIn('default_today_path(args.run_id).resolve()', finalizer)
-        self.assertNotIn("recovered_ok", card)
 
 
 if __name__ == "__main__":

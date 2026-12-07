@@ -27,9 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
-import push_to_feishu as feishu
 import topic_flow_rework as flow
-from feishu_table_registry import configured_table_id, resolve_table_id, table_name
 from source_control import DEFAULT_DB as DEFAULT_SOURCE_DB, SourceControl
 
 
@@ -2424,51 +2422,14 @@ def load_content_items_from_csv(path: Path) -> list[ContentItem]:
         return [content_item_from_row(row) for row in csv.DictReader(handle)]
 
 
-def require_feishu_env() -> str:
-    missing = [name for name in ["FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_BASE_APP_TOKEN"] if not os.getenv(name)]
-    if missing:
-        raise SystemExit(f"Feishu write requires environment variables: {', '.join(missing)}")
-    return str(os.getenv("FEISHU_BASE_APP_TOKEN"))
 
 
-def list_tables(token: str, app_token: str) -> dict[str, str]:
-    payload = feishu.request_json("GET", f"/bitable/v1/apps/{app_token}/tables", token=token)
-    return {item["name"]: item["table_id"] for item in payload.get("data", {}).get("items", [])}
 
 
-def fields_by_name(token: str, app_token: str, table_id: str) -> dict[str, dict[str, Any]]:
-    payload = feishu.request_json("GET", f"/bitable/v1/apps/{app_token}/tables/{table_id}/fields", token=token)
-    return {field["field_name"]: field for field in payload.get("data", {}).get("items", [])}
 
 
-def all_records(token: str, app_token: str, table_id: str) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    page_token = ""
-    while True:
-        suffix = f"?page_size=500{('&page_token=' + page_token) if page_token else ''}"
-        payload = feishu.request_json("GET", f"/bitable/v1/apps/{app_token}/tables/{table_id}/records{suffix}", token=token)
-        data = payload.get("data", {})
-        records.extend(data.get("items", []))
-        if not data.get("has_more"):
-            return records
-        page_token = data.get("page_token", "")
 
 
-def ensure_content_inbox_fields(token: str, app_token: str, table_id: str) -> list[str]:
-    existing = fields_by_name(token, app_token, table_id)
-    created: list[str] = []
-    for field_name in CONTENT_INBOX_FIELDS:
-        if field_name in existing:
-            continue
-        feishu.request_json(
-            "POST",
-            f"/bitable/v1/apps/{app_token}/tables/{table_id}/fields",
-            token=token,
-            body={"field_name": field_name, "type": 1},
-        )
-        created.append(field_name)
-        time.sleep(0.1)
-    return created
 
 
 def is_full_text_item(item: ContentItem) -> str:
@@ -2534,239 +2495,12 @@ def item_to_content_inbox_fields(item: ContentItem, run_id: str, is_new: bool, d
     }
 
 
-def batch_create_records(token: str, app_token: str, table_id: str, rows: list[dict[str, str]]) -> int:
-    total = 0
-    for start in range(0, len(rows), 500):
-        chunk = rows[start:start + 500]
-        feishu.request_json(
-            "POST",
-            f"/bitable/v1/apps/{app_token}/tables/{table_id}/records/batch_create",
-            token=token,
-            body={"records": [{"fields": {key: row.get(key, "") for key in CONTENT_INBOX_FIELDS}} for row in chunk]},
-        )
-        total += len(chunk)
-        time.sleep(0.15)
-    return total
 
 
-def update_record_fields(token: str, app_token: str, table_id: str, record_id: str, fields: dict[str, str]) -> None:
-    feishu.request_json(
-        "PUT",
-        f"/bitable/v1/apps/{app_token}/tables/{table_id}/records/{record_id}",
-        token=token,
-        body={"fields": fields},
-        retry=False,
-    )
 
 
-def write_content_ledger_to_feishu(
-    items: list[ContentItem],
-    run_id: str,
-    progress_callback: Callable[[dict[str, Any]], None] | None = None,
-    *,
-    candidate_fingerprints: list[str] | None = None,
-) -> dict[str, Any]:
-    progress: dict[str, Any] = {
-        "stage": "start",
-        "total_items": len(items),
-        "processed_items": 0,
-        "remaining_items": len(items),
-        "updated_existing": 0,
-        "skipped_duplicates": 0,
-        "queued_create": 0,
-        "created_records": 0,
-    }
-
-    def emit(stage: str) -> None:
-        progress["stage"] = stage
-        progress["remaining_items"] = max(0, progress["total_items"] - progress["processed_items"])
-        if progress_callback:
-            progress_callback(dict(progress))
-
-    app_token = require_feishu_env()
-    token = feishu.tenant_token()
-    tables = list_tables(token, app_token)
-    table_id, table_id_source = configured_table_id(tables, "content_inbox")
-    if table_id_source == "table_name":
-        table_id = resolve_table_id(tables, "content_inbox")
-    if not table_id:
-        raise SystemExit(f"Missing explicit Feishu table for content_inbox: {table_id_source}")
-    existing = all_records(token, app_token, table_id)
-    from canonical_owner_projection import project_fingerprints, resolve_owner_projection
-
-    owner_projection = resolve_owner_projection(items, existing, run_id, allow_new=True)
-    projected_candidates = project_fingerprints(candidate_fingerprints or [], owner_projection.manifest)
-    raw_planned_count = len(items)
-    items = owner_projection.projected_items
-    progress["raw_planned_items"] = raw_planned_count
-    progress["total_items"] = len(items)
-    progress["remaining_items"] = len(items)
-    emit("loaded_existing_records")
-    owner_record_ids = {
-        row["owner_fingerprint"]: row["record_id"]
-        for row in owner_projection.manifest["owners"]
-    }
-    owner_rows = {
-        row["owner_fingerprint"]: row
-        for row in owner_projection.manifest["owners"]
-    }
-    existing_by_id = {
-        str(record.get("record_id") or record.get("id") or ""): record
-        for record in existing
-        if str(record.get("record_id") or record.get("id") or "")
-    }
-    update_plan: list[dict[str, Any]] = []
-    to_create: list[dict[str, str]] = []
-    updated_existing = 0
-    skipped_duplicates = 0
-    for item in items:
-        owner = owner_rows[item.fingerprint]
-        action = str(owner.get("action") or "")
-        record = existing_by_id.get(owner_record_ids.get(item.fingerprint, ""))
-        if record:
-            if action == "existing_current":
-                skipped_duplicates += 1
-                progress["skipped_duplicates"] = skipped_duplicates
-                progress["processed_items"] += 1
-                continue
-            record_id = record.get("record_id") or record.get("id") or ""
-            if not record_id:
-                skipped_duplicates += 1
-                continue
-            fields = item_to_content_inbox_fields(item, run_id, is_new=False, duplicate=True)
-            if action == "existing_historical":
-                update_fields = {
-                    "最近参与运行批次": run_id,
-                    "最近采样日期": fields["最近采样日期"],
-                    "是否本次新增": "否",
-                    "是否重复": "是",
-                }
-            update_plan.append({"record_id": record_id, "owner_fingerprint": item.fingerprint, "action": action, "fields": update_fields})
-            if action == "existing_historical":
-                skipped_duplicates += 1
-                progress["skipped_duplicates"] = skipped_duplicates
-            progress["processed_items"] += 1
-            continue
-        fields = item_to_content_inbox_fields(item, run_id, is_new=True, duplicate=False)
-        to_create.append(fields)
-        progress["processed_items"] += 1
-        progress["queued_create"] = len(to_create)
-        if progress["processed_items"] % 10 == 0:
-            emit("matching_records")
-    write_plan = {
-        "run_id": run_id,
-        "raw_rows": raw_planned_count,
-        "unique_owners": owner_projection.manifest["unique_owner_count"],
-        "aliases": owner_projection.manifest["raw_alias_count"],
-        "existing_current": sum(row.get("action") == "existing_current" for row in owner_projection.manifest["owners"]),
-        "existing_historical": sum(row.get("action") == "existing_historical" for row in owner_projection.manifest["owners"]),
-        "new_create": len(to_create),
-        "local_failures": owner_projection.manifest["blocked_count"],
-        "update_count": len(update_plan),
-        "candidate_input_count": len(candidate_fingerprints or []),
-        "candidate_mapped_count": len(projected_candidates),
-        "candidate_local_failure_count": len(candidate_fingerprints or []) - len(projected_candidates),
-        "complete_before_first_business_write": True,
-    }
-    created_fields = ensure_content_inbox_fields(token, app_token, table_id)
-    emit("executing_precomputed_plan")
-    recovered_updates = 0
-    for planned in update_plan:
-        try:
-            update_record_fields(token, app_token, table_id, planned["record_id"], planned["fields"])
-        except Exception as exc:
-            reconciled = all_records(token, app_token, table_id)
-            matches = [row for row in reconciled if str(row.get("record_id") or row.get("id") or "") == planned["record_id"]]
-            if len(matches) == 1 and run_id == str(matches[0].get("fields", {}).get("最近参与运行批次") or ""):
-                recovered_updates += 1
-            else:
-                raise RuntimeError("content_inbox_update_status_unknown_after_reconciliation") from exc
-        updated_existing += 1
-        progress["updated_existing"] = updated_existing
-    emit("creating_new_records")
-    recovered_creates = 0
-    try:
-        created_records = batch_create_records(token, app_token, table_id, to_create) if to_create else 0
-    except Exception as exc:
-        reconciled = all_records(token, app_token, table_id)
-        by_fingerprint = {
-            str(row.get("fields", {}).get("内容指纹") or ""): row
-            for row in reconciled if str(row.get("fields", {}).get("内容指纹") or "")
-        }
-        expected = [str(row.get("内容指纹") or "") for row in to_create]
-        if expected and all(value in by_fingerprint and run_id in {
-            str(by_fingerprint[value].get("fields", {}).get("运行批次") or ""),
-            str(by_fingerprint[value].get("fields", {}).get("最近参与运行批次") or ""),
-        } for value in expected):
-            created_records = len(expected)
-            recovered_creates = len(expected)
-        else:
-            raise RuntimeError("content_inbox_create_status_unknown_after_reconciliation") from exc
-    progress["created_records"] = created_records
-    read_back = all_records(token, app_token, table_id)
-    read_back_identity = verify_content_ledger_readback(items, read_back, run_id)
-    return {
-        "table": table_name("content_inbox"),
-        "run_id": run_id,
-        "safe_count": owner_projection.manifest["safe_count"],
-        "created_count": created_records,
-        "skipped_historical_count": owner_projection.manifest["skipped_historical_count"],
-        "blocked_count": owner_projection.manifest["blocked_count"],
-        "blocked_reasons": owner_projection.manifest["blocked_reasons"],
-        "created_fields": created_fields,
-        "created_records": created_records,
-        "updated_existing": updated_existing,
-        "recovered_updates": recovered_updates,
-        "recovered_creates": recovered_creates,
-        "skipped_duplicates": skipped_duplicates,
-        "write_plan": write_plan,
-        "candidate_projection": {
-            "input_count": len(candidate_fingerprints or []),
-            "mapped_count": len(projected_candidates),
-            "mapped_owner_fingerprints": projected_candidates,
-            "local_failure_count": len(candidate_fingerprints or []) - len(projected_candidates),
-        },
-        "owner_projection": owner_projection.manifest,
-        "read_back_identity": read_back_identity,
-        "core_readback_green": True,
-    }
 
 
-def verify_content_ledger_readback(
-    items: list[ContentItem], read_back: list[dict[str, Any]], run_id: str
-) -> dict[str, Any]:
-    read_back_by_fingerprint = {
-        str(record.get("fields", {}).get("内容指纹") or ""): record
-        for record in read_back
-        if str(record.get("fields", {}).get("内容指纹") or "")
-    }
-    planned_fingerprints = [item.fingerprint for item in items]
-    missing_fingerprints = [value for value in planned_fingerprints if value not in read_back_by_fingerprint]
-    wrong_run_fingerprints = [
-        value for value in planned_fingerprints
-        if value in read_back_by_fingerprint
-        and run_id not in {
-            str(read_back_by_fingerprint[value].get("fields", {}).get("运行批次") or ""),
-            str(read_back_by_fingerprint[value].get("fields", {}).get("最近参与运行批次") or ""),
-        }
-    ]
-    duplicate_fingerprints = [
-        value for value in planned_fingerprints
-        if sum(1 for record in read_back if str(record.get("fields", {}).get("内容指纹") or "") == value) != 1
-    ]
-    if missing_fingerprints or wrong_run_fingerprints or duplicate_fingerprints:
-        raise RuntimeError(
-            "content_inbox_readback_identity_failed:"
-            f"missing={len(missing_fingerprints)}; wrong_run={len(wrong_run_fingerprints)}; "
-            f"duplicate={len(duplicate_fingerprints)}"
-        )
-    return {
-        "ok": True,
-        "run_id": run_id,
-        "planned_count": len(planned_fingerprints),
-        "matched_count": len(planned_fingerprints),
-        "ordered_fingerprints": planned_fingerprints,
-    }
 
 
 def write_today10_markdown(path: Path, topics: list[dict[str, Any]], logs: list[str]) -> None:
@@ -3204,7 +2938,6 @@ def main() -> int:
     parser.add_argument("--source-db", default=str(DEFAULT_SOURCE_DB), help="Source-control SQLite authority, including the AIHOT response cache.")
     parser.add_argument("--source-id", action="append", default=None, help="Collect only the named source ID; may be repeated for isolated collection checks.")
     parser.add_argument("--artifact-root", default="", help="Write this run's local artifacts beneath an explicit isolated root.")
-    parser.add_argument("--write-feishu", action="store_true", help="Write all analyzed ContentItems into Feishu 03 内容收件箱 as the content ledger.")
     parser.add_argument("--local-authority-output", action="store_true", help="Write run-scoped local authority artifacts without Feishu.")
     parser.add_argument("--run-id", default="", help="Stable run id shared by 03 内容收件箱 and 04 分析与选题.")
     parser.add_argument("--debug-top10", action="store_true", help="Write local candidate generation diagnostics into this run's output directory.")
@@ -3214,7 +2947,7 @@ def main() -> int:
     output_dir = (
         Path(args.artifact_root).resolve() / run_id
         if args.artifact_root
-        else run_output_dir(run_id, args.write_feishu, args.local_authority_output)
+        else run_output_dir(run_id, False, args.local_authority_output)
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     source_run_rows: list[dict[str, Any]] = []
@@ -3249,7 +2982,7 @@ def main() -> int:
     run_log = {
         "generated_at": now_iso(),
         "run_id": run_id,
-        "mode": "write-feishu" if args.write_feishu else "dry-run",
+        "mode": "local" if args.local_authority_output else "dry-run",
         "output_dir": str(output_dir),
         "items": len(items),
         "breakdowns": len(breakdown_rows),
@@ -3265,11 +2998,6 @@ def main() -> int:
             "debug_top10_markdown": str(output_dir / "debug_today10_generation.md"),
         },
     }
-    if args.write_feishu:
-        candidate_fingerprints = [str(row.get("内容指纹") or "") for row in today10 if str(row.get("内容指纹") or "")]
-        run_log["feishu_content_ledger"] = write_content_ledger_to_feishu(
-            items, run_id, candidate_fingerprints=candidate_fingerprints,
-        )
     log_path = output_dir / "content_sampler_log.json"
     run_log["outputs"]["content_sampler_log"] = str(log_path)
     log_path.write_text(json.dumps(run_log, ensure_ascii=False, indent=2), encoding="utf-8")

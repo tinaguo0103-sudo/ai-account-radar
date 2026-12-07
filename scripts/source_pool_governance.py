@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """AR-026 source-pool dry-run governance and coverage reporting.
 
-Default mode is local/config only. `--from-feishu` performs a read-only 01
-来源与采样 read, then produces the same dry-run report without updating Feishu.
+Reports are generated from local configuration.
 """
 from __future__ import annotations
 
@@ -15,11 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import push_to_feishu as feishu
 import topic_flow_rework as flow
-from feishu_table_registry import resolve_table_id, table_name
 from local_env import load_local_env
-from sync_source_sampling import all_records, list_fields, list_tables
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,25 +72,6 @@ def canonical_hash(value: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def load_feishu_context() -> dict[str, Any]:
-    load_local_env(required=True)
-    app_token = os.getenv("FEISHU_BASE_APP_TOKEN")
-    if not app_token:
-        raise SystemExit("FEISHU_BASE_APP_TOKEN is required for --from-feishu")
-    token = feishu.tenant_token()
-    tables = list_tables(token, app_token)
-    table_id = resolve_table_id(tables, TABLE_KEY)
-    content_table_id = resolve_table_id(tables, CONTENT_TABLE_KEY)
-    if not table_id or not content_table_id:
-        raise SystemExit(f"Missing Feishu table: {table_name(TABLE_KEY)}")
-    return {
-        "source_table_id": table_id,
-        "source_fields": list_fields(token, app_token, table_id),
-        "source_records": all_records(token, app_token, table_id),
-        "content_table_id": content_table_id,
-        "content_fields": list_fields(token, app_token, content_table_id),
-        "content_records": all_records(token, app_token, content_table_id),
-    }
 
 
 def migration_plan(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -170,43 +147,6 @@ def historical_content_audit(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def write_feishu_evidence(context: dict[str, Any], out_dir: Path) -> dict[str, str]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    records = context["source_records"]
-    plan = migration_plan(records)
-    artifacts: dict[str, tuple[str, Any]] = {
-        "before_snapshot": ("production_01_before_snapshot.json", {
-            "mode": "GET-only",
-            "table_id": context["source_table_id"],
-            "field_count": len(context["source_fields"]),
-            "record_count": len(records),
-            "snapshot_sha256": plan["before_snapshot_sha256"],
-            "records": sorted(records, key=lambda row: str(row.get("record_id") or "")),
-            "writes_feishu": False,
-        }),
-        "migration_plan": ("production_01_planned_mutations.json", plan),
-        "rollback_payload": ("production_01_rollback_payload.json", {
-            "mode": "rollback-plan-only",
-            "records": plan["rollback_payload"],
-            "writes_feishu": False,
-        }),
-        "historical_03": ("production_03_readonly_snapshot.json", {
-            **historical_content_audit(context["content_records"]),
-            "table_id": context["content_table_id"],
-            "field_count": len(context["content_fields"]),
-        }),
-        "post_migration_config": ("post_migration_source_config.json", {
-            "generated_at": datetime.now().isoformat(timespec="seconds"),
-            "source": "production_01_get_only_planned_state",
-            "sources": post_migration_sources(records),
-        }),
-    }
-    paths = {}
-    for key, (filename, payload) in artifacts.items():
-        path = out_dir / filename
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        paths[key] = str(path)
-    return paths
 
 
 def zero_fallback_audit(root: Path = ROOT) -> dict[str, Any]:
@@ -261,56 +201,22 @@ def write_report(report: dict[str, Any], out_dir: Path) -> Path:
     return path
 
 
-def write_release_sync_plan(report: dict[str, Any], out_dir: Path) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / "polluted_source_release_sync_plan.md"
-    polluted = report.get("governance", {}).get("polluted_matches", [])
-    lines = [
-        "# AR-026 Polluted Source Release Sync Plan",
-        "",
-        "Scope: Feishu 01 source-pool release action only. Do not touch historical 03 records.",
-        "",
-        "## Dry-run Result",
-        f"- polluted_source_count: {len(polluted)}",
-        "- target state: source_role=quarantined_source, default_enabled=false, participates_main_sampling=false, priority=low",
-        "- production write: not performed by this dev tool run",
-        "",
-        "## Sources",
-    ]
-    for row in polluted:
-        lines.append(f"- {row.get('name')} ({row.get('platform')}) current_role={row.get('role')}")
-    lines.extend([
-        "",
-        "## Release Steps",
-        "1. Production/PM runs this tool in read-only mode against Feishu 01 and reviews the JSON report.",
-        "2. Confirm the eight source names match the user-approved screenshot-pollution list exactly.",
-        "3. Run the separately authorized Feishu 01 sync/reconcile path to update only these source rows.",
-        "4. Re-run source governance read-only report and confirm active_competitor_count excludes quarantined sources.",
-        "5. Run collection preview/check without writing 03 to confirm planned account coverage stays full-account.",
-        "",
-        "## Rollback",
-        "If a source is quarantined by mistake, restore source_role/default_enabled/participates_main_sampling from the previous Feishu 01 row values; historical 03 remains untouched.",
-    ])
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="AR-026 source governance dry-run and full-account coverage report.")
     parser.add_argument("--config", default=str(CONFIG))
-    parser.add_argument("--from-feishu", action="store_true", help="Read Feishu 01 only; never writes.")
     parser.add_argument("--probe-report", default="", help="Optional Douyin probe JSON/CSV to merge into coverage.")
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT))
     args = parser.parse_args()
 
-    context = load_feishu_context() if args.from_feishu else None
-    sources = [source_from_feishu_record(record) for record in context["source_records"]] if context else load_config_sources(Path(args.config))
+    sources = load_config_sources(Path(args.config))
     probe_rows = load_probe_rows(args.probe_report)
     governance = flow.source_governance_plan(sources)
     coverage = flow.collection_coverage_report(sources, probe_rows)
     report = {
         "ok": True,
-        "mode": "read-only-feishu" if args.from_feishu else "local-config",
+        "mode": "local-config",
         "dry_run_only": True,
         "source_count": len(sources),
         "governance": governance,
@@ -324,21 +230,6 @@ def main() -> int:
     }
     report["ok"] = report["ok"] and report["zero_fallback_audit"]["ok"]
     out_dir = Path(args.out_dir)
-    if context:
-        report["feishu_evidence"] = write_feishu_evidence(context, out_dir)
-        plan = migration_plan(context["source_records"])
-        report["ok"] = report["ok"] and plan["ok"] and governance["active_competitor_count"] == 33
-        report["production_01_migration"] = {
-            key: plan[key]
-            for key in (
-                "ok", "record_count", "target_count", "untouched_count",
-                "missing_polluted_names", "duplicate_polluted_names",
-                "before_snapshot_sha256", "target_snapshot_sha256", "untouched_snapshot_sha256",
-            )
-        }
-    plan_path = write_release_sync_plan(report, out_dir)
-    report["release_sync_plan"] = str(plan_path)
-    report["output"] = str(out_dir / "source_governance_report.json")
     path = write_report(report, out_dir)
     audit_path = out_dir / "zero_fallback_audit.json"
     audit_path.write_text(json.dumps(report["zero_fallback_audit"], ensure_ascii=False, indent=2), encoding="utf-8")

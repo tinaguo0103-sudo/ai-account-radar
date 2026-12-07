@@ -14,7 +14,6 @@ from automation_failure_qa import qa_for_steps
 from automation_worktree_guard import check_automation_worktree, guard_failure_summary
 from full_account_collection_contract import rejection_payload, validate_account_limit_argv
 from local_env import load_local_env
-from feishu_automation_notify import notify
 from scheduled_flow_preflight import evaluate_preflight
 from source_control import DEFAULT_DB, SourceControl
 
@@ -138,7 +137,7 @@ def main() -> int:
         print(json.dumps(rejection_payload("run_daily_collection_job", account_gate), ensure_ascii=False, indent=2))
         return 2
 
-    parser = argparse.ArgumentParser(description="Run daily full-source collection then write Feishu 04.")
+    parser = argparse.ArgumentParser(description="Run the daily full-source collection pipeline.")
     parser.add_argument("--douyin-account-limit", type=int, default=0, help="0 means every eligible Douyin competitor account.")
     parser.add_argument("--douyin-video-limit", type=int, default=3)
     parser.add_argument("--wechat-article-limit", type=int, default=1)
@@ -147,8 +146,8 @@ def main() -> int:
         action="store_true",
         help="Generate raw candidates only; the outer Codex automation must apply the editorial Skill and finalize.",
     )
-    parser.add_argument("--no-notify", action="store_true", help="Do not send Feishu exception notifications.")
-    parser.add_argument("--check-only", action="store_true", help="Print the full scheduled account plan without browser, collection, or Feishu I/O.")
+    parser.add_argument("--no-notify", action="store_true", help="Compatibility option; notifications are disabled.")
+    parser.add_argument("--check-only", action="store_true", help="Print the full scheduled account plan without browser or collection I/O.")
     parser.add_argument("--source-db", default=str(DEFAULT_DB), help="Source-control SQLite authority.")
     parser.add_argument("--run-id", default="", help="Explicit exact run id.")
     parser.add_argument(
@@ -168,7 +167,7 @@ def main() -> int:
     py = sys.executable
     steps: list[dict[str, Any]] = []
 
-    preflight = evaluate_preflight("collection", check_network=True)
+    preflight = evaluate_preflight("collection", check_network=False)
     if not preflight["ok"]:
         print(json.dumps({"ok": False, "reason": "scheduled_flow_preflight_failed", "preflight": preflight}, ensure_ascii=False, indent=2))
         return 2
@@ -185,8 +184,6 @@ def main() -> int:
             "stderr": summary,
         })
         log_path = write_job_log(steps)
-        if not args.no_notify:
-            notify("AI账号雷达采集失败", failure_summary(steps, log_path))
         print(json.dumps({"ok": False, "reason": guard.reason, "log": str(log_path)}, ensure_ascii=False, indent=2))
         return 2
 
@@ -199,8 +196,6 @@ def main() -> int:
     ]))
     if steps[-1]["returncode"] != 0:
         log_path = write_job_log(steps)
-        if not args.no_notify:
-            notify("AI账号雷达采集失败", failure_summary(steps, log_path))
         print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
         return steps[-1]["returncode"]
     try:
@@ -211,8 +206,6 @@ def main() -> int:
         steps[-1]["returncode"] = 2
         steps[-1]["stderr"] = "source_plan_not_ready"
         log_path = write_job_log(steps)
-        if not args.no_notify:
-            notify("AI账号雷达采集失败", failure_summary(steps, log_path))
         print(json.dumps({"ok": False, "reason": "source_plan_not_ready", "log": str(log_path)}, ensure_ascii=False, indent=2))
         return 2
     pipeline_cmd = [
@@ -222,12 +215,10 @@ def main() -> int:
         str(args.douyin_account_limit),
         "--douyin-video-limit",
         str(args.douyin_video_limit),
-        "--write-feishu",
         "--source-db",
         str(args.source_db),
     ]
     pipeline_cmd.extend([
-        "--resolve-url-intake",
         "--fetch-wechat-public-fulltext",
         "--wechat-article-limit",
         str(args.wechat_article_limit),
@@ -239,8 +230,6 @@ def main() -> int:
     steps.append(run_step("run full-source daily pipeline", pipeline_cmd))
     log_path = write_job_log(steps)
     ok = all(step["returncode"] == 0 for step in steps)
-    if not ok and not args.no_notify:
-        notify("AI账号雷达采集失败", failure_summary(steps, log_path))
     print(json.dumps({"ok": ok, "log": str(log_path)}, ensure_ascii=False, indent=2))
     return 0 if ok else 1
 

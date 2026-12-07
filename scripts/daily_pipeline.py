@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Daily entrypoint for AI account radar.
 
-Daily operation should write to Feishu with --write-feishu. Each configured
+Each configured
 source is attempted once and only current-run successful rows enter planning.
 """
 from __future__ import annotations
@@ -105,10 +105,6 @@ def business_steps_ok(steps: list[dict[str, Any]]) -> bool:
     return all(step.get("returncode") == 0 for step in steps)
 
 
-def require_feishu_env() -> None:
-    missing = [name for name in ["FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_BASE_APP_TOKEN"] if not os.getenv(name)]
-    if missing:
-        raise SystemExit(f"--write-feishu requires environment variables: {', '.join(missing)}")
 
 
 def write_run_log(
@@ -119,7 +115,7 @@ def write_run_log(
 ) -> Path:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     path = LOG_DIR / f"daily_pipeline_{datetime.now().strftime('%Y-%m-%d')}.json"
-    output_dir = pipeline_output_dir(run_id, mode == "write-feishu") if run_id else OUT
+    output_dir = pipeline_output_dir(run_id, False, mode == "local") if run_id else OUT
     payload = {
         "ok": all(step["returncode"] == 0 for step in steps),
         "mode": mode,
@@ -531,13 +527,11 @@ def main() -> int:
         return 2
 
     parser = argparse.ArgumentParser(description="Run the daily AI account radar pipeline.")
-    parser.add_argument("--write-feishu", action="store_true", help="Write Feishu changes for selected steps: URL resolver writes 03/updates 02; 今日候选池 writes 04 and refreshes 00.")
     parser.add_argument("--no-feishu-runtime", action="store_true", help="Write exact local run artifacts with every Feishu path disabled.")
     parser.add_argument("--no-fetch-aihot", action="store_true", help="Skip AIHOT network fetch for an isolated test run.")
     parser.add_argument("--run-id", default="", help="Use an explicit run id across source, 03, editorial, 04, and card state.")
     parser.add_argument("--business-date", default="", help="Exact Asia/Shanghai business date associated with --run-id.")
     parser.add_argument("--source-package", default="", help="Exact-run source-only package directory; validated before source collection and manual merge.")
-    parser.add_argument("--resolve-url-intake", action="store_true", help="Resolve URLs from Feishu 02 URL投喂入口 into ContentItem rows before sampling.")
     parser.add_argument("--fetch-wechat-public-fulltext", action="store_true", help="Discover exact public WeChat article URLs and parse their full text.")
     parser.add_argument("--wechat-public-config", default=str(DEFAULT_WECHAT_PUBLIC_CONFIG))
     parser.add_argument("--wechat-article-limit", type=int, default=1)
@@ -552,14 +546,9 @@ def main() -> int:
         help="Stop after raw candidate generation so the outer Codex automation can apply ai-account-editorial-director without nested codex exec.",
     )
     args = parser.parse_args()
-    if args.no_feishu_runtime and (args.write_feishu or args.resolve_url_intake):
-        parser.error("--no-feishu-runtime conflicts with Feishu-backed paths")
     args.douyin_account_limit = account_gate.value
 
     load_local_env()
-
-    if args.write_feishu or args.resolve_url_intake:
-        require_feishu_env()
 
     py = sys.executable
     steps: list[dict[str, Any]] = []
@@ -632,23 +621,6 @@ def main() -> int:
     step_env = os.environ.copy()
     step_env["RUN_ID"] = run_id
     step_env["AI_ACCOUNT_RADAR_RUN_ID"] = run_id
-
-    if args.resolve_url_intake:
-        resolver_cmd = [py, str(ROOT / "scripts" / "url_content_resolver.py"), "--out", str(URL_RESOLVED)]
-        resolver_cmd.append("--feishu-intake")
-        if args.write_feishu:
-            resolver_cmd.append("--write-feishu")
-        steps.append(run_step("resolve URL intake into ContentItem rows", resolver_cmd, env=step_env))
-        if steps[-1]["returncode"] != 0:
-            isolate_source_failure(
-                steps[-1],
-                source="url_intake",
-                state="resolver_failed",
-                reason=str(steps[-1].get("stderr") or "url_intake_failed"),
-            )
-            manual_inputs = []
-        else:
-            manual_inputs = [URL_RESOLVED_MANUAL]
 
     if args.fetch_wechat_public_fulltext:
         wechat_dir = OUT / "runs" / run_id / "sources" / "wechat"
@@ -797,19 +769,16 @@ def main() -> int:
         "--manual", manual_path, "--run-id", run_id,
         "--source-db", str(args.source_db),
     ]
-    if args.no_feishu_runtime:
-        sampler_cmd.append("--local-authority-output")
+    sampler_cmd.append("--local-authority-output")
     if args.no_fetch_aihot:
         sampler_cmd.append("--no-fetch-aihot")
-    if args.write_feishu:
-        sampler_cmd.append("--write-feishu")
-    steps.append(run_step("generate content breakdowns and 今日候选池", sampler_cmd, env=step_env if args.write_feishu else None))
+    steps.append(run_step("generate content breakdowns and 今日候选池", sampler_cmd, env=step_env))
     if steps[-1]["returncode"] != 0:
-        log_path = write_run_log(steps, "write-feishu" if args.write_feishu else "dry-run", run_id)
+        log_path = write_run_log(steps, "local", run_id)
         print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
         return steps[-1]["returncode"]
 
-    output_dir = pipeline_output_dir(run_id, args.write_feishu, args.no_feishu_runtime)
+    output_dir = pipeline_output_dir(run_id, False, True)
     sampler_log = read_json(output_dir / "content_sampler_log.json")
     aihot_events = []
     for outcome in sampler_log.get("source_runs", []):
@@ -863,14 +832,14 @@ def main() -> int:
         failures = collection_failure_steps(steps)
         log_path = write_run_log(
             steps,
-            "write-feishu" if args.write_feishu else "dry-run",
+            "local",
             run_id,
             downstream_report=downstream_report,
         )
         payload = {
             "ok": not failures,
             "status": "failed_or_partial" if failures else "completed_empty",
-            "mode": "write-feishu" if args.write_feishu else "dry-run",
+            "mode": "local",
             "today_10_topics": 0,
             "wrote_feishu": False,
             "log": str(log_path),
@@ -908,7 +877,7 @@ def main() -> int:
         downstream_report["source_package_input_sha256"] = str((source_package or {}).get("input_sha256") or "")
         log_path = write_run_log(
             steps,
-            "write-feishu" if args.write_feishu else "dry-run",
+            "local",
             run_id,
             downstream_report=downstream_report,
         )
@@ -918,12 +887,12 @@ def main() -> int:
             "collection_ok": collection_ok,
             "collection_status": "deferred_editorial" if collection_ok else downstream_report["collection_status"],
             "source_failure_steps": [str(step.get("name") or "") for step in source_failures],
-            "mode": "write-feishu" if args.write_feishu else "dry-run",
+            "mode": "local",
             "run_id": run_id,
             "run_output_dir": str(output_dir),
             "today_10_topics": str(today10_path),
             "log": str(log_path),
-            "note": "Outer Codex automation must apply ai-account-editorial-director and finalize the run before 10:00 card sending.",
+            "note": "Outer Codex automation must apply ai-account-editorial-director and finalize the run to complete the local run.",
         }
         payload.update(downstream_report)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -942,34 +911,9 @@ def main() -> int:
     ]
     steps.append(run_step("apply ai-account-editorial-director fields", editorial_cmd, env=step_env))
     if steps[-1]["returncode"] != 0:
-        log_path = write_run_log(steps, "write-feishu" if args.write_feishu else "dry-run", run_id)
+        log_path = write_run_log(steps, "local", run_id)
         print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
         return steps[-1]["returncode"]
-    dry_run_cmd = [
-        py, str(ROOT / "scripts" / "push_today10_to_feishu.py"),
-        "--input", str(today10_path), "--run-id", run_id,
-    ]
-    steps.append(run_step("dry-run 今日候选池 Feishu write", dry_run_cmd))
-    if steps[-1]["returncode"] != 0:
-        log_path = write_run_log(steps, "write-feishu" if args.write_feishu else "dry-run", run_id)
-        print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
-        return steps[-1]["returncode"]
-
-    if args.write_feishu:
-        write_cmd = [py, str(ROOT / "scripts" / "push_today10_to_feishu.py"), "--input", str(today10_path), "--write", "--run-id", run_id]
-        steps.append(run_step("write 今日候选池 to Feishu 04 分析与选题", write_cmd, env=step_env))
-        if steps[-1]["returncode"] != 0:
-            log_path = write_run_log(steps, "write-feishu", run_id)
-            print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
-            return steps[-1]["returncode"]
-
-        verify_cmd = [py, str(ROOT / "scripts" / "verify_today10_feishu_consistency.py"), "--input", str(today10_path), "--run-id", run_id]
-        steps.append(run_step("verify Feishu 04 今日候选池 consistency", verify_cmd, env=step_env))
-        if steps[-1]["returncode"] != 0:
-            log_path = write_run_log(steps, "write-feishu", run_id)
-            print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
-            return steps[-1]["returncode"]
-
     ok = business_steps_ok(steps)
     final_report = dict(downstream_report)
     final_report.update({
@@ -981,18 +925,18 @@ def main() -> int:
     })
     log_path = write_run_log(
         steps,
-        "write-feishu" if args.write_feishu else "dry-run",
+        "local",
         run_id,
         downstream_report=final_report,
     )
     payload = {
         "ok": ok,
-        "mode": "write-feishu" if args.write_feishu else "dry-run",
+        "mode": "local",
         "run_id": run_id,
         "run_output_dir": str(output_dir),
         "today_10_topics": str(today10_path),
         "log": str(log_path),
-        "wrote_feishu": bool(args.write_feishu and ok),
+        "wrote_feishu": False,
     }
     payload.update(final_report)
     print(json.dumps(payload, ensure_ascii=False, indent=2))

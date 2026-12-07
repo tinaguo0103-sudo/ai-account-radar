@@ -45,33 +45,8 @@ class ProductionReleaseGateTests(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 self.assertIn(reason, result["reasons"])
 
-    def test_check_only_accepts_safe_skip_and_preserves_artifacts(self) -> None:
-        payload = {"ok": True, "check_only": True, "sent": False, "reason": "no_today_candidates"}
-        def fake_run(command, **_kwargs):
-            return {**command_result(json.dumps(payload)), "command": command}
-        with patch.object(gate, "run", side_effect=fake_run), patch.object(gate, "topic_card_artifact_snapshot", side_effect=[{"a": "1"}, {"a": "1"}]):
-            result = gate.check_topic_card_production_release()
-        self.assertTrue(result["ok"])
-        self.assertIn("--check-only", result["command"])
-        self.assertIn("--no-notify", result["command"])
 
-    def test_check_only_rejects_malformed_sent_or_artifact_mutation(self) -> None:
-        cases = [
-            ("not-json", [{}, {}]),
-            (json.dumps({"check_only": True, "sent": True}), [{}, {}]),
-            (json.dumps({"check_only": False, "sent": False}), [{}, {}]),
-            (json.dumps({"check_only": True, "sent": False, "writes_feishu": True}), [{}, {}]),
-            (json.dumps({"check_only": True, "sent": False, "notification_sent": True}), [{}, {}]),
-            (json.dumps({"check_only": True, "sent": False}), [{"a": "1"}, {"a": "2"}]),
-        ]
-        for stdout, snapshots in cases:
-            with self.subTest(stdout=stdout), patch.object(gate, "run", return_value=command_result(stdout)), patch.object(gate, "topic_card_artifact_snapshot", side_effect=snapshots):
-                self.assertFalse(gate.check_topic_card_production_release()["ok"])
 
-    def test_default_dev_guard_semantics_remain(self) -> None:
-        blocked = command_result(json.dumps({"check_only": True, "sent": False, "reason": "running_from_unexpected_directory"}), returncode=2)
-        with patch.object(gate, "run", return_value=blocked), patch.object(gate, "ROOT", Path("/tmp/release-worktree")), patch.object(gate, "PRODUCTION_ROOT", Path("/tmp/production")):
-            self.assertTrue(gate.check_topic_card_guard()["ok"])
 
     def test_default_gate_accepts_release_rc_but_not_main(self) -> None:
         with patch.object(gate, "run", return_value=command_result("## release/ar020e-rc2-20260715...origin/main\n")):
@@ -80,10 +55,18 @@ class ProductionReleaseGateTests(unittest.TestCase):
             self.assertTrue(gate.check_git_dev()["ok"])
         with patch.object(gate, "run", return_value=command_result("## release/ar033b-exact-input-20260716...origin/release/ar033b-exact-input-20260716\n")):
             self.assertTrue(gate.check_git_dev()["ok"])
+        with patch.object(gate, "run", return_value=command_result("## fix/weekly-review-20261206\n")):
+            self.assertTrue(gate.check_git_dev()["ok"])
         with patch.object(gate, "run", return_value=command_result("## main...origin/main\n")):
             self.assertFalse(gate.check_git_dev()["ok"])
         with patch.object(gate, "run", return_value=command_result("## release/unrelated...origin/release/unrelated\n")):
             self.assertFalse(gate.check_git_dev()["ok"])
+
+    def test_smoke_uses_local_mode_without_manual_argument(self) -> None:
+        output = '{"ok": true, "mode": "local", "wrote_feishu": false}'
+        with patch.object(gate, "run", return_value=command_result(output)) as run:
+            self.assertTrue(gate.check_daily_pipeline_full_smoke()["ok"])
+        self.assertNotIn("--manual", run.call_args.args[0])
 
     def test_real_temporary_git_fixture_enforces_main_clean_and_remote_head(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

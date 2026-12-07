@@ -130,18 +130,6 @@ class SourcePoolGovernanceTests(unittest.TestCase):
         self.assertFalse(audit["writes_feishu"])
         self.assertFalse(audit["touches_historical_03"])
 
-    def test_feishu_loader_uses_get_only_helpers(self) -> None:
-        with mock.patch.object(governance, "load_local_env"), \
-             mock.patch.object(governance.os, "getenv", return_value="app"), \
-             mock.patch.object(governance.feishu, "tenant_token", return_value="token"), \
-             mock.patch.object(governance, "list_tables", return_value={
-                 "01 来源与采样": "source-table", "03 内容收件箱": "content-table",
-             }), \
-             mock.patch.object(governance, "list_fields", return_value={}), \
-             mock.patch.object(governance, "all_records", return_value=[]):
-            context = governance.load_feishu_context()
-        self.assertEqual(context["source_table_id"], "source-table")
-        self.assertEqual(context["content_table_id"], "content-table")
 
     def test_scheduled_check_only_reports_all_platforms_without_twelve_cap(self) -> None:
         sources = [source(f"douyin-{index}") for index in range(31)]

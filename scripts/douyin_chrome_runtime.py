@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
@@ -59,13 +60,14 @@ def listener_pids(port: int) -> list[int]:
 def process_open_file_names(pid: int) -> list[str]:
     result = subprocess.run(
         ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-Fn"],
-        text=True,
         capture_output=True,
         check=False,
     )
     if result.returncode != 0:
-        raise RuntimeError(f"lsof_open_files_failed:{result.stderr.strip()}")
-    return [line[1:] for line in result.stdout.splitlines() if line.startswith("n/")]
+        raise RuntimeError(f"lsof_open_files_failed:{os.fsdecode(result.stderr).strip()}")
+    def decode_path(value: bytes) -> str:
+        return os.fsdecode(re.sub(rb"\\x([0-9a-fA-F]{2})", lambda match: bytes([int(match[1], 16)]), value))
+    return [decode_path(line[1:]) for line in result.stdout.splitlines() if line.startswith(b"n/")]
 
 
 def profile_open_file_proof(

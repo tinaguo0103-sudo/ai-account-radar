@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import unittest
 
-import ar020d_semantic_owner_gate as active_gate
 import semantic_owner_dataflow as audit
 import topic_skill_replay_evaluation as replay
 
@@ -73,11 +72,6 @@ class SemanticOwnerDataflowTests(unittest.TestCase):
 '''
         self.assertEqual(audit.audit_source(source), [])
 
-    def test_active_static_and_behavioral_gate_passes(self) -> None:
-        result = active_gate.run_gate()
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(result["static"]["violation_count"], 0)
-        self.assertEqual(result["behavioral"]["failure_count"], 0)
 
 
 if __name__ == "__main__":

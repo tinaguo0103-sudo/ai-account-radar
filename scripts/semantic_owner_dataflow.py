@@ -26,8 +26,6 @@ ACTIVE_FILES = (
     "editorial_skill_runner.py",
     "topic_field_contract.py",
     "validate_ar020d_visible_closure.py",
-    "push_today10_to_feishu.py",
-    "feishu_topic_decision_card.py",
 )
 
 

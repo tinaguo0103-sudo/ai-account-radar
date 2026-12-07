@@ -66,44 +66,7 @@ def incident_shape() -> tuple[list[content_sampler.ContentItem], list[dict], lis
 
 
 class AR043BusinessFirstCollectionTests(unittest.TestCase):
-    def writer_context(self, stored: list[dict], *, update_side_effect=None):
-        def update(_token, _app, _table, record_id, fields):
-            row = next(value for value in stored if value["record_id"] == record_id)
-            row["fields"].update(copy.deepcopy(fields))
-            if update_side_effect:
-                update_side_effect(record_id, fields)
 
-        return mock.patch.multiple(
-            content_sampler,
-            require_feishu_env=mock.DEFAULT,
-            list_tables=mock.DEFAULT,
-            configured_table_id=mock.DEFAULT,
-            ensure_content_inbox_fields=mock.DEFAULT,
-            all_records=mock.DEFAULT,
-            update_record_fields=mock.DEFAULT,
-            batch_create_records=mock.DEFAULT,
-        ), {
-            "require_feishu_env": "app",
-            "list_tables": [],
-            "configured_table_id": ("table", "env"),
-            "ensure_content_inbox_fields": [],
-            "all_records": lambda *_: copy.deepcopy(stored),
-            "update_record_fields": update,
-            "batch_create_records": lambda *_args: 0,
-        }
-
-    def run_writer(self, stored, items, candidates, **kwargs):
-        patcher, values = self.writer_context(stored, **kwargs)
-        with patcher as mocks, mock.patch.object(content_sampler.feishu, "tenant_token", return_value="token"), mock.patch.object(content_sampler.time, "sleep"):
-            for name, value in values.items():
-                mocks[name].side_effect = value if callable(value) else None
-                if not callable(value):
-                    mocks[name].return_value = value
-            return content_sampler.write_content_ledger_to_feishu(
-                items,
-                RUN_ID,
-                candidate_fingerprints=candidates,
-            )
 
     def test_incident_matrix_normal_owner_plan_and_identical_rerun(self) -> None:
         items, stored, candidates = incident_shape()
@@ -116,46 +79,6 @@ class AR043BusinessFirstCollectionTests(unittest.TestCase):
         self.assertEqual(15, projection.manifest["raw_alias_count"])
         self.assertEqual(51, projection.manifest["historical_participation_count"])
         self.assertEqual(50, len(owners.project_fingerprints(candidates, projection.manifest)))
-
-        first = self.run_writer(stored, items, candidates)
-        self.assertTrue(first["core_readback_green"])
-        self.assertEqual(51, first["write_plan"]["existing_historical"])
-        self.assertEqual(51, first["updated_existing"])
-        self.assertEqual(0, first["created_records"])
-        self.assertEqual(127, first["read_back_identity"]["matched_count"])
-        self.assertEqual(15, first["write_plan"]["aliases"])
-        self.assertEqual(50, first["candidate_projection"]["mapped_count"])
-        self.assertEqual(0, first["candidate_projection"]["local_failure_count"])
-        self.assertEqual(original_ids, [row["record_id"] for row in stored])
-        self.assertEqual(original_runs, {row["record_id"]: row["fields"]["运行批次"] for row in stored})
-        self.assertTrue(all(row["fields"]["最近参与运行批次"] == RUN_ID for row in stored))
-
-        second = self.run_writer(stored, items, candidates)
-        self.assertEqual(0, second["created_records"])
-        self.assertEqual(0, second["updated_existing"])
-        self.assertEqual(127, second["read_back_identity"]["matched_count"])
-        self.assertEqual(50, second["candidate_projection"]["mapped_count"])
-        self.assertEqual(original_ids, [row["record_id"] for row in stored])
-
-    def test_after_commit_update_loss_reconciles_without_follow_up(self) -> None:
-        items, stored, candidates = incident_shape()
-        raised = {"done": False}
-
-        def lose_response(_record_id, _fields):
-            if not raised["done"]:
-                raised["done"] = True
-                raise TimeoutError("response lost after commit")
-
-        result = self.run_writer(
-            stored,
-            items,
-            candidates,
-            update_side_effect=lose_response,
-        )
-        self.assertTrue(result["core_readback_green"])
-        self.assertEqual(1, result["recovered_updates"])
-        self.assertEqual(0, result["created_records"])
-        self.assertNotIn("today_view", result)
 
     def test_wechat_failure_is_source_local_and_zero_candidates_only_blocks_downstream(self) -> None:
         steps = [{

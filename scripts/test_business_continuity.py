@@ -8,7 +8,6 @@ import canonical_owner_projection as owners
 import content_sampler
 import daily_pipeline
 import persona_counterfactual_audit as persona_audit
-import refresh_console_daily
 import topic_editorial_state_machine as editorial
 
 
@@ -179,19 +178,6 @@ class BusinessContinuityTests(unittest.TestCase):
             {"name": "verify Feishu 04", "returncode": 0},
         ]
         self.assertTrue(daily_pipeline.business_steps_ok(steps))
-        tables = {
-            "00 主控台": "tbl-console",
-            "03 内容收件箱": "tbl-content",
-            "04 分析与选题": "tbl-topic",
-            "06 完整脚本与制作包": "tbl-script",
-            "07 资产与复盘": "tbl-assets",
-            "08 学习记录": None,
-        }
-        self.assertEqual(refresh_console_daily.missing_table_report(tables), {
-            "required": [],
-            "optional": ["08 学习记录"],
-        })
-
     def test_integrated_partial_flow_reaches_safe_plan_survivor_and_finalization(self) -> None:
         self.test_source_local_failures_leave_truthful_downstream_usable()
         self.test_historical_owner_is_reused_while_safe_and_new_continue()

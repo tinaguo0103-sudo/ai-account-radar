@@ -5,8 +5,6 @@ import unittest
 from unittest.mock import patch
 
 import editorial_skill_runner
-import feishu_topic_decision_card
-import push_today10_to_feishu
 import topic_field_contract as contract
 
 
@@ -343,77 +341,10 @@ class AR020BFieldContractTests(unittest.TestCase):
 
         self.assertTrue(any(issue.code == "hint_leak_without_skill_trace" for issue in issues))
 
-    def test_non_state_machine_row_is_omitted_from_04(self) -> None:
-        invalid = {
-            "来源内容": "普通来源",
-            "对应栏目": "真实工作流改造",
-            "推荐动作": "生成脚本包",
-            "是否建议进入制作": "是",
-            "今日建议级别": "推荐制作",
-        }
 
-        visible, omitted = push_today10_to_feishu.feishu_visible_rows([invalid])
 
-        self.assertEqual(visible, [])
-        self.assertEqual(omitted, 1)
 
-    def test_04_writer_prefers_explicit_staging_topic_table_id(self) -> None:
-        with patch.dict("os.environ", {"FEISHU_TOPIC_TABLE_ID": "tbl_ar020b_l3_test"}), \
-                patch.object(push_today10_to_feishu, "list_tables", side_effect=AssertionError("list_tables should not be called")):
-            table_id, source = push_today10_to_feishu.get_topic_table("token", "app")
 
-        self.assertEqual(table_id, "tbl_ar020b_l3_test")
-        self.assertEqual(source, "FEISHU_TOPIC_TABLE_ID")
-
-    def test_04_writer_maps_skill_action_and_title_permission_to_feishu_fields(self) -> None:
-        row = {
-            "选题命题": "Codex 联动 Obsidian 后先测资料回流",
-            "推荐动作": "补证据",
-            "title_permission": "内部测试标题",
-            "可发布标题": "",
-            "今日建议级别": "推荐制作",
-            "AI味风险": "低",
-            "对应方向": "真实工作流改造",
-            "来源构成": "对标视频 / xuan酱",
-            "一句话Brief": "测试资料能不能回到选题台。",
-            "我要做的实验": "拿5条资料测试回流。",
-        }
-
-        mapped = push_today10_to_feishu.map_row(row, 1, "2026-07-07", "ar020b_l3")
-
-        self.assertEqual(mapped["推荐动作"], "补证据")
-        self.assertEqual(mapped["title_permission"], "内部测试标题")
-        self.assertEqual(mapped["今日建议级别"], "推荐制作")
-
-    def test_04_writer_maps_editorial_trace_fields(self) -> None:
-        row = {
-            "选题命题": "Codex 联动 Obsidian 后先测资料回流",
-            "推荐动作": "补证据",
-            "title_permission": "内部测试标题",
-            "今日建议级别": "推荐制作",
-            "主编判断摘要": "来源在讲知识库，我会先看它能不能进入自己的信息雷达；但还缺真实素材路径。",
-            "标题思路": "标题先落在资料回流，不写成工具教程。",
-        }
-
-        mapped = push_today10_to_feishu.map_row(row, 1, "2026-07-07", "ar020c")
-
-        self.assertIn("信息雷达", mapped["主编判断摘要"])
-        self.assertIn("资料回流", mapped["标题思路"])
-        self.assertIn("主编", mapped["卡片速读"])
-
-    def test_topic_card_markdown_shows_editorial_trace_and_title_thinking(self) -> None:
-        markdown = feishu_topic_decision_card.card_markdown_for_candidate(1, {
-            "选题标题": "资料回流测试",
-            "一句话Brief": "Brief",
-            "主编判断摘要": "来源在讲知识库，我会看它能不能进入信息雷达；但还缺真实素材路径。",
-            "标题思路": "标题落在资料回流，不写成工具教程。",
-            "推荐动作": "补证据",
-            "title_permission": "内部测试标题",
-        })
-
-        self.assertIn("主编：来源在讲知识库", markdown)
-        self.assertIn("标题思路：标题落在资料回流", markdown)
-        self.assertIn("不会进入下方", markdown)
 
 
 if __name__ == "__main__":

@@ -32,42 +32,6 @@ class LocalEnvTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "No env file found"):
                 local_env.load_local_env(required=True)
 
-    def test_ar011_cli_entries_fail_actionably_when_env_missing(self) -> None:
-        missing = "/private/tmp/ai-radar-missing-env-file"
-        commands = [
-            [
-                sys.executable,
-                "scripts/setup_script_package_clickable_links.py",
-                "--table-id",
-                "tbl_test",
-            ],
-            [
-                sys.executable,
-                "scripts/script_package_clickable_link_flow_qa.py",
-                "--table-id",
-                "tbl_test",
-            ],
-            [
-                sys.executable,
-                "scripts/backfill_script_package_clickable_links.py",
-                "--table-id",
-                "tbl_test",
-                "--limit",
-                "1",
-                "--output-json",
-                "/private/tmp/ar011_rc_backfill_probe.json",
-            ],
-        ]
-        env = os.environ.copy()
-        env["AI_ACCOUNT_RADAR_ENV_FILE"] = missing
-        env["PYTHONPATH"] = "scripts"
-        for command in commands:
-            with self.subTest(command=command[1]):
-                result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, env=env)
-                combined = result.stdout + result.stderr
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("No env file found", combined)
-                self.assertNotIn("unexpected keyword argument 'required'", combined)
 
 
 if __name__ == "__main__":

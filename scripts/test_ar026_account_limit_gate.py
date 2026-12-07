@@ -44,21 +44,19 @@ class AccountLimitContractTests(unittest.TestCase):
                 mock.patch.object(run_daily_collection_job, "load_local_env") as load_env, \
                 mock.patch.object(run_daily_collection_job, "run_step") as run_step, \
                 mock.patch.object(run_daily_collection_job, "write_job_log") as write_log, \
-                mock.patch.object(run_daily_collection_job, "notify") as notify, \
                 contextlib.redirect_stdout(stdout):
             result = run_daily_collection_job.main()
         self.assertEqual(result, 2)
         payload = json.loads(stdout.getvalue())
         self.assertEqual(payload["status"], "limited_plan_rejected")
         self.assertFalse(payload["side_effects_started"])
-        for sentinel in (load_env, run_step, write_log, notify):
+        for sentinel in (load_env, run_step, write_log):
             sentinel.assert_not_called()
 
     def _assert_daily_rejects_before_side_effects(self, mutation: tuple[str, ...]) -> None:
         stdout = io.StringIO()
         with mock.patch.object(sys, "argv", ["daily_pipeline.py", *mutation]), \
                 mock.patch.object(daily_pipeline, "load_local_env") as load_env, \
-                mock.patch.object(daily_pipeline, "require_feishu_env") as require_env, \
                 mock.patch.object(daily_pipeline, "run_step") as run_step, \
                 mock.patch.object(daily_pipeline, "write_run_log") as write_log, \
                 contextlib.redirect_stdout(stdout):
@@ -67,7 +65,7 @@ class AccountLimitContractTests(unittest.TestCase):
         payload = json.loads(stdout.getvalue())
         self.assertEqual(payload["status"], "limited_plan_rejected")
         self.assertFalse(payload["env_loaded"])
-        for sentinel in (load_env, require_env, run_step, write_log):
+        for sentinel in (load_env, run_step, write_log):
             sentinel.assert_not_called()
 
     def test_outer_rejects_cap_matrix_before_every_side_effect(self) -> None:

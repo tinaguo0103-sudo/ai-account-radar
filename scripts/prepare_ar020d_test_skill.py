@@ -19,7 +19,8 @@ import editorial_skill_runner as runner
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DEST = Path("/private/tmp/ai-account-editorial-director-ar020d-test")
+TEST_ROOT = Path("/private/tmp/ai-account-editorial-director-tests").resolve()
+DEFAULT_DEST = TEST_ROOT / "ar020d-test"
 
 
 def copy_file(src: Path, dest: Path) -> dict[str, str | int]:
@@ -36,6 +37,9 @@ def copy_file(src: Path, dest: Path) -> dict[str, str | int]:
 
 
 def prepare(dest: Path, *, overwrite: bool) -> dict[str, object]:
+    dest = dest.expanduser().resolve()
+    if dest == TEST_ROOT or TEST_ROOT not in dest.parents:
+        raise ValueError(f"Destination must be inside isolated test root: {TEST_ROOT}")
     if dest.exists() and overwrite:
         shutil.rmtree(dest)
     if dest.exists() and any(dest.iterdir()) and not overwrite:

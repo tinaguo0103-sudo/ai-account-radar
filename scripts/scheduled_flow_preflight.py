@@ -14,12 +14,8 @@ from local_env import env_files, load_local_env
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRYPOINT_TABLE_KEYS = {
-    "collection": ("FEISHU_SOURCE_TABLE_ID", "FEISHU_CONTENT_TABLE_ID"),
-    "editorial": ("FEISHU_TOPIC_TABLE_ID",),
-    "card": ("FEISHU_TOPIC_TABLE_ID",),
-}
-CORE_ENV_KEYS = ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "FEISHU_BASE_APP_TOKEN")
+ENTRYPOINT_TABLE_KEYS = {"collection": (), "editorial": ()}
+CORE_ENV_KEYS = ()
 
 
 def is_staging_environment(environ: dict[str, str]) -> bool:
@@ -35,9 +31,6 @@ def writable_path(path: Path) -> bool:
     return candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK)
 
 
-def api_hostname(environ: dict[str, str]) -> str:
-    raw = environ.get("FEISHU_API_BASE_URL", "https://open.feishu.cn")
-    return str(urlparse(raw).hostname or "")
 
 
 def evaluate_preflight(
@@ -55,28 +48,10 @@ def evaluate_preflight(
 
     core_paths = core_paths or [ROOT / "output"]
     core_unwritable = [str(path) for path in core_paths if not path_probe(path)]
-    missing_env = [key for key in CORE_ENV_KEYS if not env.get(key, "").strip()]
-    if is_staging_environment(env):
-        missing_env.extend(key for key in ENTRYPOINT_TABLE_KEYS[entrypoint] if not env.get(key, "").strip())
-        if entrypoint == "card" and not (
-            env.get("FEISHU_CARD_RECEIVE_TARGETS", "").strip()
-            or env.get("FEISHU_CARD_RECEIVE_ID", "").strip()
-        ):
-            missing_env.append("FEISHU_CARD_RECEIVE_TARGETS")
-    missing_env = sorted(set(missing_env))
-
-    dns_ok: bool | None = None
+    missing_env: list[str] = []
+    dns_ok = None
     dns_error = ""
-    host = api_hostname(env)
-    if check_network and not missing_env:
-        try:
-            if not host:
-                raise OSError("missing_api_hostname")
-            resolver(host, 443, type=socket.SOCK_STREAM)
-            dns_ok = True
-        except OSError as exc:
-            dns_ok = False
-            dns_error = f"{exc.__class__.__name__}: {exc}"
+    host = ""
 
     classifications: list[str] = []
     if core_unwritable:
@@ -94,7 +69,7 @@ def evaluate_preflight(
         "missing_environment_keys": missing_env,
         "core_paths_writable": not core_unwritable,
         "core_unwritable_paths": core_unwritable,
-        "dns_checked": check_network,
+        "dns_checked": False,
         "dns_available": dns_ok,
         "dns_error": dns_error,
         "api_host": host,

@@ -61,7 +61,7 @@
     },
     {
       "name": "URL采样P0支持",
-      "rule": "url_content_resolver.py 正式支持公众号文章URL、抖音单条视频URL（含搜索页modal_id和iesdouyin/share/video）、RSS/Atom、普通网页Jina Reader；默认dry-run输出本地文件，显式 --write-feishu 才写入 03 内容收件箱。公众号文章按全文解析，保留正文/全文、正文长度、是否全文解析、原始payload路径和解析说明；如飞书正文字段截断，解析说明必须标出原始长度和payload路径。抖音P0仅做浅层解析，不含口播字幕和评论区。"
+      "rule": "url_content_resolver.py 支持公众号文章、抖音视频、RSS/Atom 和普通网页 URL，解析结果写入本地文件；抖音 P0 仅做浅层解析。"
     },
     {
       "name": "抖音能力分层",
@@ -69,19 +69,19 @@
     },
     {
       "name": "采集频率与测试边界",
-      "rule": "日常正式运行以写入飞书为准；dry-run 仅用于开发验证。每个来源在本轮只执行一次；失败来源贡献零行，安全来源继续。测试 Skill、标题质量、选题筛选或飞书字段写入时使用明确绑定的exact-run测试输入，不把历史采集产物送回正常路径。"
+      "rule": "日常运行使用本地 SQLite 来源配置并输出本地运行产物。每个来源在本轮只执行一次；失败来源贡献零行，安全来源继续。测试时使用明确绑定的 exact-run 输入。"
     },
     {
       "name": "AIHOT日报接口",
       "rule": "AIHOT精选使用 /api/public/items?mode=selected&take=30；AIHOT日报使用 /api/public/daily。不得把 AIHOT 首页 HTML 当 JSON 解析。单个AIHOT源失败时记录来源名、URL、状态、失败原因和preview，显示部分源失败但不阻塞主流程。"
     },
     {
-      "type": "飞书API规则",
-      "rule": "飞书OpenAPI默认使用 https://open.feishu.cn；如本机DNS解析失败，可临时设置 FEISHU_API_BASE_URL=https://open.larksuite.com。所有脚本统一通过 push_to_feishu.py 的公共请求封装读取此环境变量。"
+      "type": "本地运行规则",
+      "rule": "来源配置由本地 SQLite 管理，采集及分析结果保存在对应运行批次目录。"
     },
     {
       "type": "运行批次规则",
-      "rule": "daily_pipeline.py 每次运行生成 run_YYYYMMDD_HHMMSS 形式的运行批次，并同步写入 03 内容收件箱 与 04 分析与选题。03 今日采集视图用于看本日参与拆解的内容账本，04 今日挑选卡片用于快速扫选题；卡片速读字段把Brief、实验、痛点、验证、证据缺口和操作提示合并到卡片正文。04 今日候选池表格视图用于排查本轮最新可用候选。"
+      "rule": "daily_pipeline.py 每次运行生成运行批次，并将内容采集和候选结果保存在对应的本地运行目录中。"
     },
     {
       "name": "URL采样暂不支持",
@@ -183,7 +183,7 @@
       "daily_visible": "否，只有新增来源或粘贴内容时打开。",
       "user_editable": "是，可以新增来源、修正关注重点、粘贴内容。",
       "default_view": "当前主对标池 / 历史参考池 / 系统/官方源 / 手动入口",
-      "scripts_write": "sync_source_sampling.py 从 config/content_sources.yaml 同步来源角色、启用状态、优先级和规范字段到飞书；content_sampler.py 读取 default_enabled 控制默认采样。",
+      "scripts_write": "本地 SQLite 保存来源配置；content_sampler.py 根据启用状态进行采样。",
       "human_edit": "新增对标账号、补 AIHOT 页面、维护来源规则；具体 URL 投喂走 02 URL投喂入口。"
     },
     {
@@ -191,16 +191,16 @@
       "role": "输入入口表 / 临时投喂表",
       "why": "让用户只需要把公众号文章、抖音单条视频、RSS/Atom或普通网页链接丢进来，系统再解析进入内容池。",
       "input": "用户手动粘贴公众号文章URL、抖音单条视频URL、RSS/Atom或普通网页链接。",
-      "output": "03 内容收件箱、daily_pipeline.py --resolve-url-intake。",
-      "upstream": "用户手动粘贴 URL；本地 URL 文件也可通过 daily_pipeline.py --url-file 进入同一 resolver。",
-      "downstream": "url_content_resolver.py、03 内容收件箱、daily_pipeline.py --resolve-url-intake。",
+      "output": "本地 URL 解析结果和内容采样流程。",
+      "upstream": "用户通过本地文件或参数向 url_content_resolver.py 提供 URL。",
+      "downstream": "本地 URL 解析结果和内容采样流程。",
       "daily_usage": "backend",
       "producer": "用户手动投喂、半自动采样脚本。",
       "consumer": "url_content_resolver.py、content_sampler.py。",
       "daily_visible": "否，有新链接要投喂时才打开。",
       "user_editable": "是，粘贴URL和备注；解析完成后可手动删除。",
       "default_view": "URL投喂入口",
-      "scripts_write": "url_content_resolver.py 会读取此表；显式 --write-feishu 时写入 03 内容收件箱，并回写 02 的处理状态、失败原因和解析结果摘要；不作为长期业务数据表。",
+      "scripts_write": "url_content_resolver.py 读取显式提供的 URL 或本地文件，将解析结果写入本地文件。",
       "human_edit": "只在投喂链接、查看解析失败原因或清理已解析记录时编辑。"
     },
     {
@@ -217,7 +217,7 @@
       "daily_visible": "否，排查来源或去重时才看。",
       "user_editable": "通常不需要；只在修正标题、摘要、链接、重复状态时编辑。",
       "default_view": "内容收件箱 / 今日采集",
-      "scripts_write": "url_content_resolver.py 显式 --write-feishu 时写入 URL 解析结果；content_sampler.py 显式 --write-feishu 时写入本轮参与分析的 AIHOT、URL投喂和其他 ContentItem，并按内容指纹/URL去重。",
+      "scripts_write": "url_content_resolver.py 输出本地 URL 解析结果；content_sampler.py 输出本轮内容对象和分析结果。",
       "human_edit": "发现内容重复、链接错、摘要错、来源错时。"
     },
     {
@@ -226,7 +226,7 @@
       "why": "回答这条内容为什么值得看、和账号定位有什么关系、从哪个业务场景切入、下一步做不做。",
       "input": "03 内容收件箱、AIHOT 分析、对标分析、人工判断。",
       "output": "06 完整脚本与制作包、00 主控台、07 资产与复盘、后续日报。",
-      "upstream": "03 内容收件箱、output/runs/<run_id>/today_10_topics.csv、push_today10_to_feishu.py、AIHOT 和对标内容拆解。dry-run 输出在 output/dry_runs/<run_id>/，不得覆盖最近一次正式写入结果。",
+      "upstream": "本地采集与内容拆解，运行结果保存在 output/runs/<run_id>/today_10_topics.csv。",
       "downstream": "06 完整脚本与制作包、07 资产与复盘、00 主控台。",
       "daily_usage": "daily",
       "producer": "规则分析、AI 分析、人工主编判断。",
@@ -234,7 +234,7 @@
       "daily_visible": "是，是最核心工作区。",
       "user_editable": "是，必须允许人工修正状态、选择原因标签、人工一句话判断、方向、业务场景和推荐理由。",
       "default_view": "今日挑选卡片 / 今日决策看板 / 待学习样本 / 今日候选池",
-      "scripts_write": "push_today10_to_feishu.py 只写今日候选池正式字段，并写入推荐日期、运行批次和卡片速读；setup_topic_selection_workspace.py 创建挑选卡片、决策看板、证据和学习视图，并可给当前批次补写卡片速读；learn_from_topic_selection.py 读取人工状态和原因标签生成学习摘要；脚本稿标记字段由 codex_script_package_runner.py 写入，daily_pipeline.py 不自动生成脚本包。",
+      "scripts_write": "daily_pipeline.py 生成本地运行结果；选题确认和后续写作按当前工作流处理。",
       "human_edit": "决定生成脚本包、暂存、归档、不做时；尽量补选择原因标签；发现 AI 判断偏离定位时写人工一句话判断。"
     },
     {
@@ -243,15 +243,15 @@
       "why": "承接 04 里被选中的选题和制作方向补充，生成完整脚本与制作执行包，并在飞书保留状态、飞书文档/文件夹入口、本地文档路径、文档同步报警、素材提醒、发布前核验和 QA。",
       "input": "04 分析与选题 中人工状态为生成脚本包的记录，以及交互卡片里的制作方向补充；不再兼容旧状态，也不再仅凭AI推荐动作自动生成。",
       "output": "06 完整脚本与制作包、本地平铺 Markdown、飞书文档入口、人工制作、07 资产与复盘。",
-      "upstream": "04 分析与选题、本机 watcher、codex_script_package_runner.py、script_package_shared.py、Austin不加班脚本Skill。",
+      "upstream": "已确认的选题、制作方向和 Austin不加班脚本Skill。",
       "downstream": "人工拍摄制作、07 资产与复盘；任务拆分表后续单独设计。",
       "daily_usage": "daily",
-      "producer": "本机 codex_script_package_runner.py、script_package_shared.py、Austin不加班脚本Skill。",
+      "producer": "写作工作流和 Austin不加班脚本Skill。",
       "consumer": "用户本人。",
       "daily_visible": "是，进入制作阶段后查看。",
       "user_editable": "是，可人工修正是否可拍、素材提醒、发布前核验和 QA。",
       "default_view": "脚本包主视图 / 待处理与异常",
-      "scripts_write": "本机 LaunchAgent 登录自启 watch_script_package_queue.py，默认每5分钟扫描04里推荐日期在近5天内且人工状态已确认、是否已生成脚本稿为空/否/未生成的待生成记录，并排除明显测试标题；空队列不调用 Codex，有待生成记录时才调用 codex_script_package_runner.py 和 codex exec 生成06。QA 为 revise 时自动带上一轮 QA 原因重跑 1 次；最终 pass 写 是否已生成脚本稿=是，最终 revise/blocked 写 需人工处理，避免重复消耗。超过5天的旧记录或测试记录需要显式 --record-id / --include-test-records 补跑。完整 Markdown 从项目根目录 06 完整脚本与制作包 打开，飞书06只保存轻量记录、飞书文档/文件夹入口、本地文档路径和同步报警。",
+      "scripts_write": "已确认选题通过当前写作工作流处理，候选输入格式见 docs/writer_invocation_contract.md。",
       "human_edit": "打开06完整脚本或本机 Markdown 后，确认脚本是否可拍、素材提醒是否准确、发布前核验是否完成。"
     },
     {

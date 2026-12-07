@@ -3,13 +3,13 @@
 当前 WEB-010 写作候选入口与双阶段 envelope 见 [Writer invocation contract](docs/writer_invocation_contract.md)。
 以下旧飞书/06/watcher 说明保留历史背景，不替代该候选合同，也不授予发布权限。
 
-`ai-account-radar` 是「AI账号信息雷达 + 今日候选池 + 飞书执行台」。
+`ai-account-radar` 是 AI 账号信息雷达和今日候选池工作流。
 
 ## 实施判断
 
 当前系统不是竞品数据监控，也不是账号互动数据抓取。它的核心是“对标内容拆解器 + AIHOT选题筛选器”：让 AIHOT 热点、对标视频、公众号文章进入系统，拆解它们如何选题、开头、组织结构、证明专业、引导转化，再转成适合你账号定位的今日选题。
 
-当前主路径是飞书 8 张核心业务表 + `99 规则与字典`。CSV/Excel 仍保留为降级输出和排错备份，但不再作为日常主要使用路径。
+当前采集工作流使用本地 SQLite 来源配置和按运行批次保存的本地结果。
 
 自动采集只接入公开、低风险来源；抖音、小红书、视频号等平台第一版只做浅层内容采样或手动链接、标题、封面、简介、字幕/OCR 文本导入后分析，不强抓、不下载、不绕过限制。
 
@@ -110,34 +110,17 @@ python3 scripts/sync_editorial_skill.py --install-public --yes --force-overwrite
 - `scripts/content_sampler.py`：内容采样与拆解脚本，输出内容对象、内容拆解和初筛后的今日候选池。
 - `scripts/editorial_skill_runner.py`：Skill 主编层执行脚本，默认调用本机已登录的 Codex CLI，只读取本机全局私有版 `ai-account-editorial-director`；全局版缺失时直接失败，不自动使用仓库脱敏版。需要临时测试脱敏镜像时，必须用 `EDITORIAL_SKILL_DIR` 显式指定目录。它要求 Skill 先完成 `Gate` 主编门控，输出 `主编筛选 / 主编自由稿 / 我的真实矛盾 / 场景依据 / 证据强度 / title_permission`；再整理 `Workflow Experiment Card` 工作流实验命题卡，核心写入 `选题命题 / 我要做的实验 / 热点触发点 / 我的工作流痛点 / 旧流程痛点 / AI介入点 / 验证方式 / 可沉淀资产 / 我的思考点 / 重点体现 / 可展示证据 / 需要补的证据`；最后只有 `title_permission=可发布标题` 才写入 `可发布标题 / 标题备选`。`--engine deterministic` 只作为显式离线应急选项。
 - `scripts/sync_editorial_skill.py`：把仓库中的公开脱敏版 `skills/ai-account-editorial-director/` 安装到全局 Codex Skills。默认 dry-run；已有全局 Skill 时会拒绝覆盖，只有显式 `--install-public --yes --force-overwrite-existing` 才会先备份再替换。
-- `scripts/daily_pipeline.py`：日常总入口；日常使用加 `--write-feishu` 写入飞书，默认本地模式只用于开发验证。抖音在每个正式 run 中只执行一次页面自有采集尝试。
-- `scripts/url_content_resolver.py`：正式 URL 内容采样 adapter，把公众号文章、抖音单条视频、RSS/Atom、普通网页解析成标准 ContentItem；默认只输出本地文件，显式 `--write-feishu` 才写入 `03 内容收件箱`。
-- `scripts/push_today10_to_feishu.py`：把今日候选池写入飞书 `04 分析与选题`，不写被淘汰的调试候选。
-- `scripts/setup_topic_selection_workspace.py`：把 `04 分析与选题` 配成飞书原生挑选台，创建/修正卡片视图、看板视图、学习样本视图，以及 `选择原因标签 / 人工一句话判断 / 学习状态` 反馈字段。
-- `scripts/feishu_topic_decision_card.py`：从 `04` 最新批次生成“一张飞书交互式选题速选卡”，卡片里只需要勾选要生成脚本包的候选、选择推进原因并可补一句手工原因；提交后由飞书开放平台配置的腾讯云 SCF receiver 回写，选中项进入脚本包生成队列，未选项标记为不做。`serve-long-connection --write` 只作为历史开发调试入口，不是日常路径。
-- `scripts/run_topic_decision_card_session.py`：一键发送选题速选卡，发送后即可结束；用户点击后的回写由腾讯云 SCF receiver 承接，适合作为日常挑选入口。
-- `scripts/check_feishu_card_cloud_receiver.py`：不写表的健康检查脚本，用 `challenge` 校验腾讯云 SCF 函数 URL，并读一次 `04 分析与选题` 确认飞书凭证和表权限正常。
-- `scripts/learn_from_topic_selection.py`：读取 `04` 中用户已经改过的状态和原因标签，生成待确认的选题偏好学习摘要；默认只学习最近一次正式运行批次。建议日常使用 `--mark-pending-confirm`，先把样本标为 `待确认学习`。只有用户确认后运行 `--approve-latest`，`editorial_skill_runner.py` 才会读取已确认摘要并带入下一轮主编判断。
-- `scripts/reorganize_feishu_tables.py`：保留 table_id 和数据，按新逻辑顺序重命名飞书表，并准备 `06 完整脚本与制作包`。
-- `scripts/codex_script_package_runner.py`：本机 Codex 脚本包生成器；从 `04 分析与选题` 读取人工确认的选题状态和制作方向补充，默认只处理近 5 天记录并排除明显测试标题，调用本机 `codex exec` 与全局私有 Skill 生成平铺 Markdown 脚本包，写入 `06 完整脚本与制作包` 轻量记录。QA 为 `revise` 时自动带着上一轮 QA 原因重跑 1 次；最终 `pass` 时把原 `04` 标记为 `是`，最终仍 `revise/blocked` 时标记为 `需人工处理`，避免 watcher 重复消耗。
-- `scripts/script_package_shared.py`：`04 -> 06` 脚本包链路共享函数，集中维护飞书字段、待生成队列、Austin Skill 加载和 Topic Card 标准化。
-- `scripts/watch_script_package_queue.py`：本机轻量 watcher；每隔几分钟扫描一次 `04` 的待生成队列，空队列只做飞书 API 检查，不调用 Codex，有待生成记录时才调用 `codex_script_package_runner.py`。
-- `scripts/install_script_package_watcher_launch_agent.py`：把 06 watcher 安装成 macOS 用户级 LaunchAgent，登录后自动拉起；睡眠唤醒通常会继续跑，重启后登录会自动恢复。
-- `scripts/sync_austin_scripting_skill.py`：把仓库公开脱敏版 `skills/austin-no-overtime-scripting/` 单向安装到全局 Codex Skills。只支持“仓库脱敏版 -> 全局安装”，不提供全局私有版回写仓库；已有全局 Skill 时默认拒绝覆盖，避免敏感素材误提交。
-- `scripts/simplify_feishu_workspace.py`：按当前白名单清理飞书 `03/04` 字段；`04` 会保留挑选卡片、决策看板、证据和学习相关视图。
+- `scripts/daily_pipeline.py`：日常采集总入口，使用本地 SQLite 来源配置，输出本次运行的本地结果。
+- `scripts/url_content_resolver.py`：把公众号文章、抖音单条视频、RSS/Atom 和普通网页解析成标准 ContentItem，并输出本地文件。
+- `scripts/source_pool_governance.py`：管理本地 SQLite 来源池。
+- `scripts/sync_austin_scripting_skill.py`：将仓库脱敏 Skill 单向安装到全局 Codex Skills。
 - `output/`：运行后生成 CSV 和 Excel。
-- `docs/schedule_local.md`：本机轻量 watcher 运行说明；当前 `06` 生成由 `watch_script_package_queue.py` 按需触发，不使用每小时 Codex automation。
-- `docs/feishu_topic_selection_v0_3.md`：`04 分析与选题` 的飞书原生挑选台说明，包含卡片/看板/学习字段和自动化边界。
-- `docs/feishu_interactive_topic_card.md`：飞书交互式选题速选卡说明；用于解决卡片视图字段截断、逐条点开太慢的问题。
-- `prompt_templates.md`：对标分析、热点分析、转选题、生成 Brief 的 Prompt。
-- `feishu_setup.md`：飞书字段类型、视图、公式和提醒建议。
-- `config/system_rules.yaml`：机器可读的系统规则源文件，说明表逻辑、字段字典、状态流转、评分规则和 AI 边界。
-- `scripts/sync_rules_dictionary.py`：导出/同步 `99 规则与字典`，并在 `00 主控台` 写入规则入口卡片。
-- `scripts/refresh_console_daily.py`：刷新 `00 主控台` 伪仪表盘卡片，并生成每日 `AI账号雷达日报`。
+- `prompt_templates.md`：对标分析、热点分析和转选题的 Prompt。
+- `config/system_rules.yaml`：机器可读的系统规则和字段字典。
 
 ## Austin不加班脚本Skill
 
-`Austin不加班脚本Skill` 现在不再生成中间脚本大纲，也不再写任何中间 Brief 表。选题确认并补充制作方向后，正式路径由本机轻量 watcher `scripts/watch_script_package_queue.py` 扫描近 5 天待生成队列；空队列不调用 Codex，有待生成记录时才调用 `scripts/codex_script_package_runner.py`，通过本机 `codex exec` 和全局私有 Skill 生成 `06 完整脚本与制作包`。如果第一轮 QA 是 `revise`，runner 会把上一轮 QA 原因、开头钩子和核心观点传回 Codex 自动重写 1 次；第二轮仍不通过才进入 `待处理与异常`。完整内容统一落到项目根目录 `06 完整脚本与制作包/YYYY-MM-DD_选题标题_完整脚本与制作包.md`，包含口播全文、视频结构、录屏/素材清单、分段执行方案、剪辑交接、发布包草稿和 QA；飞书 `06` 只保存轻量记录、飞书文档/文件夹入口、本地文档路径和同步报警。
+选题确认后，写作候选及双阶段输入格式见 [Writer invocation contract](docs/writer_invocation_contract.md)。
 
 运行时规则：
 
@@ -149,13 +132,13 @@ python3 scripts/sync_editorial_skill.py --install-public --yes --force-overwrite
 
 ## 一键运行
 
-日常正式入口，写入飞书：
+日常本地工作流入口：
 
 ```bash
-python3 scripts/daily_pipeline.py --resolve-url-intake --write-feishu
+python3 scripts/daily_pipeline.py
 ```
 
-这条命令会处理 `02 URL投喂入口` 的新链接、执行本轮抖音采集尝试、拉取公开热点源，并把核心结果写入 `03 内容收件箱` 和后续 exact-run 流程。日常不要先跑一遍 dry-run；dry-run 只在改采集、改规则或排查 bug 时使用。
+这条命令使用本地 SQLite 来源配置，执行本轮采集并将结果写入 `output/runs/<run_id>/`，供后续主编和写作工作流使用。
 
 开发验证但不访问 AIHOT：
 
@@ -255,7 +238,7 @@ python3 scripts/daily_pipeline.py --fetch-wechat-fulltext-provider --wechat-full
 FEISHU_APP_ID=xxx \
 FEISHU_APP_SECRET=xxx \
 FEISHU_BASE_APP_TOKEN=xxx \
-python3 scripts/daily_pipeline.py --resolve-url-intake --write-feishu
+python3 scripts/daily_pipeline.py
 ```
 
 这就是日常正式路径，不需要先 dry-run。脚本会处理本轮新 URL、执行一次抖音采集尝试并写入飞书。只有在改动 URL resolver、字段映射或采集逻辑时，才先去掉 `--write-feishu` 做开发验证：
@@ -274,7 +257,7 @@ FEISHU_API_BASE_URL=https://open.larksuite.com \
 FEISHU_APP_ID=xxx \
 FEISHU_APP_SECRET=xxx \
 FEISHU_BASE_APP_TOKEN=xxx \
-python3 scripts/daily_pipeline.py --resolve-url-intake --write-feishu
+python3 scripts/daily_pipeline.py
 ```
 
 `--write-feishu` 会把解析出的新 URL 内容写入 `03 内容收件箱`，同时把本轮参与分析的 AIHOT 等 ContentItem 也同步进 `03`，再把今日候选池写入 `04 分析与选题`，并回写 `02 URL投喂入口` 的处理状态、失败原因和解析结果摘要。`02 URL投喂入口` 只作为临时链接入口，解析完成后可手动删除记录，不需要长期保留。

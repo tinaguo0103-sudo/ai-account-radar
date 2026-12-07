@@ -19,7 +19,6 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import feishu_topic_decision_card
 import publish_website_projection
 import source_control_http
 import website_publisher_client
@@ -27,9 +26,6 @@ from source_control import SourceControl
 
 
 class Stage3HardeningTests(unittest.TestCase):
-    def test_feishu_callback_server_is_hard_retired(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "feishu_callback_retired"):
-            feishu_topic_decision_card.serve_callback("127.0.0.1", 0, False)
 
     def test_source_control_http_guards_origin_content_type_secret_and_body_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

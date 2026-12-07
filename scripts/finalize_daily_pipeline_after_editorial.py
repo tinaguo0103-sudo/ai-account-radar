@@ -6,9 +6,7 @@ again from `editorial_skill_runner.py` can fail in that context, so the outer
 agent may enrich `today_10_topics.csv` directly using the global editorial
 Skill. This script only performs the mechanical tail of the pipeline:
 
-- dry-run and write Feishu 04;
-- verify Feishu 04 consistency;
-- mark the exact daily pipeline log as finalized.
+- update the exact run-local sampler and pipeline logs.
 
 It does not generate editorial content.
 """
@@ -118,12 +116,12 @@ def update_run_sampler_log(run_id: str, today_path: Path) -> None:
     payload = read_json(run_log_path)
     if not payload:
         raise RuntimeError("exact_run_sampler_log_missing")
-    if str(payload.get("run_id") or "") != run_id or str(payload.get("mode") or "") != "write-feishu":
+    if str(payload.get("run_id") or "") != run_id or str(payload.get("mode") or "") != "local":
         raise RuntimeError("exact_run_sampler_log_identity_mismatch")
     payload.update({
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "run_id": run_id,
-        "mode": "write-feishu",
+        "mode": "local",
         "output_dir": str(output_dir),
         "today_candidates": csv_row_count(today_path),
     })
@@ -167,7 +165,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Finalize a daily run after external editorial enrichment.")
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--input", default="")
-    parser.add_argument("--write-feishu", action="store_true")
     args = parser.parse_args()
 
     py = sys.executable
@@ -177,6 +174,11 @@ def main() -> int:
     authoritative_path = default_today_path(args.run_id).resolve()
     if today_path.resolve() != authoritative_path:
         raise SystemExit(f"Finalizer input must be exact run-scoped artifact: {authoritative_path}")
+    try:
+        update_run_sampler_log(args.run_id, today_path)
+    except RuntimeError as exc:
+        print(json.dumps({"ok": False, "reason": str(exc)}, ensure_ascii=False))
+        return 2
     if recommended_row_count(today_path) == 0:
         log_path = update_pipeline_log(args.run_id, [], True)
         print(json.dumps({
@@ -191,77 +193,7 @@ def main() -> int:
         }, ensure_ascii=False, indent=2))
         return 0
 
-    if args.write_feishu:
-        try:
-            load_local_env(required=True)
-        except SystemExit as exc:
-            print(json.dumps({
-                "ok": False,
-                "reason": "environment_not_loaded",
-                "detail": str(exc),
-                "external_calls": 0,
-                "business_writes": 0,
-            }, ensure_ascii=False, indent=2))
-            return 2
-
-    if args.write_feishu:
-        preflight = evaluate_preflight("editorial", check_network=True)
-        if not preflight["ok"]:
-            print(json.dumps({"ok": False, "reason": "scheduled_flow_preflight_failed", "preflight": preflight}, ensure_ascii=False, indent=2))
-            return 2
-        try:
-            update_run_sampler_log(args.run_id, today_path)
-        except RuntimeError as exc:
-            print(json.dumps({
-                "ok": False,
-                "reason": str(exc),
-                "external_calls": 0,
-                "business_writes": 0,
-            }, ensure_ascii=False, indent=2))
-            return 2
-
     steps: list[dict[str, Any]] = []
-    dry_run_cmd = [
-        py, str(ROOT / "scripts" / "push_today10_to_feishu.py"),
-        "--input", str(today_path), "--run-id", args.run_id,
-    ]
-    steps.append(run_step("dry-run 今日候选池 Feishu write after external editorial", dry_run_cmd))
-    if steps[-1]["returncode"] != 0:
-        log_path = update_pipeline_log(args.run_id, steps, False)
-        print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
-        return steps[-1]["returncode"]
-
-    if args.write_feishu:
-        write_cmd = [
-            py,
-            str(ROOT / "scripts" / "push_today10_to_feishu.py"),
-            "--input",
-            str(today_path),
-            "--write",
-            "--run-id",
-            args.run_id,
-        ]
-        steps.append(run_step("write 今日候选池 to Feishu 04 after external editorial", write_cmd))
-        if steps[-1]["returncode"] != 0:
-            log_path = update_pipeline_log(args.run_id, steps, False)
-            print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
-            return steps[-1]["returncode"]
-
-        verify_cmd = [
-            py,
-            str(ROOT / "scripts" / "verify_today10_feishu_consistency.py"),
-            "--input",
-            str(today_path),
-            "--run-id",
-            args.run_id,
-        ]
-        steps.append(run_step("verify Feishu 04 after external editorial", verify_cmd))
-        if steps[-1]["returncode"] != 0:
-            log_path = update_pipeline_log(args.run_id, steps, False)
-            print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
-            return steps[-1]["returncode"]
-        douyin_candidate_lifecycle.mark_written_04(csv_fingerprints(today_path), run_id=args.run_id)
-
     ok = daily_pipeline.business_steps_ok(steps)
     log_path = update_pipeline_log(args.run_id, steps, ok)
     print(json.dumps({

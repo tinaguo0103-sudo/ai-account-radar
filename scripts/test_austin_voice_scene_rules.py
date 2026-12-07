@@ -258,7 +258,6 @@ class AustinVoiceResearchFusionTest(unittest.TestCase):
 
     def test_method_update_does_not_hardcode_user_examples_or_sample_helpers(self) -> None:
         paths = [
-            ROOT / "scripts" / "codex_script_package_runner.py",
             ROOT / "skills" / "austin-no-overtime-scripting" / "SKILL.md",
             ROOT / "skills" / "austin-no-overtime-scripting" / "scripts" / "austin_scripting.py",
             ROOT / "skills" / "austin-voice-scriptwriter" / "SKILL.md",

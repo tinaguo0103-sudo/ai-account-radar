@@ -21,15 +21,18 @@ PRODUCTION_ROOT = PROJECT_ROOT / "ai_account_radar"
 PY_COMPILE_TARGETS = (
     "scripts/automation_failure_qa.py",
     "scripts/automation_worktree_guard.py",
+    "scripts/daily_pipeline.py",
+    "scripts/content_sampler.py",
+    "scripts/url_content_resolver.py",
+    "scripts/source_pool_governance.py",
+    "scripts/scheduled_flow_preflight.py",
+    "scripts/finalize_daily_pipeline_after_editorial.py",
     "scripts/run_daily_collection_job.py",
     "scripts/full_account_collection_contract.py",
     "scripts/douyin_chrome_runtime.py",
     "scripts/start_douyin_cdp_chrome.py",
     "scripts/check_douyin_session.py",
-    "scripts/run_topic_card_if_fresh.py",
-    "scripts/watch_script_package_queue.py",
     "scripts/local_env.py",
-    "scripts/check_feishu_card_cloud_receiver.py",
     "scripts/topic_flow_rework.py",
     "scripts/topic_field_contract.py",
     "scripts/topic_replay_evaluation.py",
@@ -38,9 +41,7 @@ PY_COMPILE_TARGETS = (
     "scripts/ar020e_expression_calibration.py",
     "scripts/ar020e_daily_editorial_entrypoint.py",
     "scripts/exact_candidate_input.py",
-    "scripts/ar020e_schema_readiness.py",
     "scripts/semantic_owner_dataflow.py",
-    "scripts/ar020d_semantic_owner_gate.py",
     "scripts/wewe_provider_health.py",
     "scripts/wewe_current_feed_reader.py",
     "scripts/wewe_admin_chrome_runtime.py",
@@ -48,7 +49,6 @@ PY_COMPILE_TARGETS = (
     "scripts/install_production_keepawake.py",
 )
 DEFAULT_FEISHU_READ_TABLE_KEYS = ("topic_decision", "script_package")
-SMOKE_MANUAL = "data/manual/content_items.example.jsonl"
 
 
 def run(command: list[str], *, cwd: Path = ROOT, env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -71,6 +71,7 @@ def check_git_dev() -> dict[str, Any]:
         or "release/ar033" in first_line
         or "ar034" in first_line
         or "release/ar034" in first_line
+        or first_line.startswith("## fix/")
     )
     return {"ok": ok, "name": "dev worktree branch/status", **status}
 
@@ -158,8 +159,6 @@ def check_py_compile() -> dict[str, Any]:
 
 def check_failure_qa_rules() -> dict[str, Any]:
     cases = [
-        ("HTTP 403 {\"code\":91403,\"msg\":\"Forbidden\"}", "飞书多维表权限不足"),
-        ("HTTP 403 {\"code\":1770040,\"msg\":\"no folder permission\"}", "飞书用户可见文件夹无写入权限"),
         ("ReadTimeout ConnectionError", "网络连接或 DNS 临时失败"),
         ("Cannot connect to the Docker daemon ai-radar-wewe-rss", "公众号全文 provider 启动或登录状态异常"),
         ("needs_login_or_verification Chrome CDP", "抖音采样遇到登录、验证或 CDP 访问问题"),
@@ -179,15 +178,6 @@ def check_failure_qa_rules() -> dict[str, Any]:
     }
 
 
-def check_ar020d_semantic_owner_gate() -> dict[str, Any]:
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(ROOT / "scripts")
-    result = run([sys.executable, "scripts/ar020d_semantic_owner_gate.py"], env=env)
-    return {
-        "ok": result["returncode"] == 0,
-        "name": "AR-020D semantic owner dataflow and sentinel gate",
-        **result,
-    }
 
 
 def check_exact_candidate_input_gate() -> dict[str, Any]:
@@ -252,51 +242,10 @@ def check_douyin_runtime_gate() -> dict[str, Any]:
     }
 
 
-def check_feishu_receiver_node_tests() -> dict[str, Any]:
-    return {
-        "ok": True,
-        "name": "Feishu card receiver Node tests (retired)",
-        "returncode": 0,
-        "stdout": "feishu-card-receiver retired on 2026-11-21",
-        "stderr": "",
-        "command": [],
-        "cwd": str(ROOT),
-    }
 
 
-def check_topic_card_guard() -> dict[str, Any]:
-    if ROOT.resolve() == PRODUCTION_ROOT.resolve():
-        return {
-            "ok": False,
-            "name": "topic card production guard in dev",
-            "returncode": 2,
-            "stdout": "",
-            "stderr": "Refusing to run Topic Card guard probe from the production worktree.",
-            "command": [sys.executable, "scripts/run_topic_card_if_fresh.py", "--check-only"],
-            "cwd": str(ROOT),
-        }
-    result = run([sys.executable, "scripts/run_topic_card_if_fresh.py", "--check-only"])
-    ok = result["returncode"] == 2 and (
-        "running_from_development_worktree" in result["stdout"]
-        or "running_from_unexpected_directory" in result["stdout"]
-        or "running_from_non_production_branch" in result["stdout"]
-    )
-    return {"ok": ok, "name": "topic card production guard in dev", **result}
 
 
-def topic_card_artifact_snapshot() -> dict[str, str]:
-    paths: list[Path] = []
-    decision_dir = ROOT / "output" / "decision_cards"
-    if decision_dir.exists():
-        paths.extend(path for path in decision_dir.rglob("*") if path.is_file())
-    for path in (ROOT / "output").glob("*topic*decision*card*.json"):
-        if path.is_file():
-            paths.append(path)
-    snapshot = {}
-    for path in sorted(set(paths)):
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        snapshot[str(path.relative_to(ROOT))] = f"{path.stat().st_size}:{path.stat().st_mtime_ns}:{digest}"
-    return snapshot
 
 
 def parse_single_json_output(stdout: str) -> dict[str, Any]:
@@ -306,70 +255,8 @@ def parse_single_json_output(stdout: str) -> dict[str, Any]:
     return value
 
 
-def check_topic_card_production_release() -> dict[str, Any]:
-    command = [sys.executable, "scripts/run_topic_card_if_fresh.py", "--check-only", "--no-notify"]
-    before = topic_card_artifact_snapshot()
-    result = run(command)
-    after = topic_card_artifact_snapshot()
-    payload: dict[str, Any] = {}
-    parse_error = ""
-    try:
-        payload = parse_single_json_output(result["stdout"])
-    except (json.JSONDecodeError, ValueError) as exc:
-        parse_error = f"{type(exc).__name__}: {exc}"
-    artifacts_unchanged = before == after
-    ok = (
-        result["returncode"] == 0
-        and not parse_error
-        and payload.get("check_only") is True
-        and payload.get("sent") is False
-        and payload.get("wrote_feishu") is not True
-        and payload.get("writes_feishu") is not True
-        and payload.get("notified") is not True
-        and payload.get("notification_sent") is not True
-        and artifacts_unchanged
-    )
-    return {
-        "ok": ok,
-        "name": "production Topic Card check-only/no-notify guard",
-        **result,
-        "stdout": json.dumps({
-            "payload": payload,
-            "parse_error": parse_error,
-            "artifacts_unchanged": artifacts_unchanged,
-            "writes_feishu": False,
-            "sent": payload.get("sent") if payload else None,
-        }, ensure_ascii=False),
-        "payload": payload,
-        "parse_error": parse_error,
-        "artifacts_unchanged": artifacts_unchanged,
-    }
 
 
-def check_feishu_read(env_file: str, table_keys: list[str]) -> dict[str, Any]:
-    env = os.environ.copy()
-    env["AI_ACCOUNT_RADAR_ENV_FILE"] = env_file
-    results = []
-    ok = True
-    for table_key in table_keys:
-        result = run([
-            sys.executable,
-            "scripts/check_feishu_card_cloud_receiver.py",
-            "--skip-receiver",
-            "--table-key",
-            table_key,
-        ], env=env)
-        results.append({"table_key": table_key, **result})
-        ok = ok and result["returncode"] == 0
-    return {
-        "ok": ok,
-        "name": "staging/test Feishu read-only check",
-        "returncode": 0 if ok else 1,
-        "stdout": json.dumps(results, ensure_ascii=False, indent=2),
-        "stderr": "\n".join(str(result.get("stderr") or "") for result in results if result.get("stderr")),
-        "command": ["check_feishu_card_cloud_receiver.py", "--skip-receiver", "--table-key", ",".join(table_keys)],
-        "cwd": str(ROOT),
-    }
 
 
 def check_daily_pipeline_full_smoke() -> dict[str, Any]:
@@ -380,42 +267,16 @@ def check_daily_pipeline_full_smoke() -> dict[str, Any]:
         "scripts/daily_pipeline.py",
         "--no-fetch-aihot",
         "--no-fetch-douyin",
-        "--manual",
-        SMOKE_MANUAL,
     ], env=env)
     ok = (
         result["returncode"] == 0
         and '"ok": true' in result["stdout"]
-        and '"mode": "dry-run"' in result["stdout"]
+        and '"mode": "local"' in result["stdout"]
         and '"wrote_feishu": false' in result["stdout"]
     )
     return {"ok": ok, "name": "full local deterministic pipeline smoke without Feishu writes", **result}
 
 
-def check_qa_notification_smoke(env_file: str) -> dict[str, Any]:
-    env = os.environ.copy()
-    env["AI_ACCOUNT_RADAR_ENV_FILE"] = env_file
-    qa_result = run([
-        sys.executable,
-        "scripts/automation_failure_qa.py",
-        "--reason",
-        "exact_run_artifact_not_generated_today",
-        "--run-id",
-        "premerge_smoke",
-    ], env=env)
-    if qa_result["returncode"] != 0:
-        return {"ok": False, "name": "failure QA notification smoke", **qa_result}
-
-    body = "【测试】失败 QA 预合并通知链路测试\n不会写入业务表，不会发送选题卡。\n\n" + qa_result["stdout"]
-    notify_result = run([
-        sys.executable,
-        "scripts/feishu_automation_notify.py",
-        "--title",
-        "【测试】AI账号雷达失败QA预合并测试",
-        "--body",
-        body,
-    ], env=env)
-    return {"ok": notify_result["returncode"] == 0, "name": "failure QA notification smoke", **notify_result}
 
 
 def summarize(checks: list[dict[str, Any]]) -> dict[str, Any]:
@@ -438,15 +299,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run safe pre-merge checks from the dev worktree.")
     parser.add_argument("--production-release-check", action="store_true", help="Run the explicit production release gate from the configured clean production main worktree.")
     parser.add_argument("--expected-head", default="", help="Required exact local/origin main SHA for --production-release-check.")
-    parser.add_argument("--env-file", default="", help="Optional staging/test env file for read-only Feishu check.")
-    parser.add_argument("--feishu-read", action="store_true", help="Run a read-only Feishu check using --env-file or AI_ACCOUNT_RADAR_ENV_FILE.")
-    parser.add_argument("--table-key", action="append", default=[], help="Feishu table key to read during --feishu-read. Defaults to 04 and 06.")
-    parser.add_argument("--full-smoke", action="store_true", help="Run a full local dry-run pipeline smoke. This can take a few minutes.")
-    parser.add_argument("--notify-smoke", action="store_true", help="Send a clearly labeled test QA notification using --env-file.")
+    parser.add_argument("--full-smoke", action="store_true", help="Run a full local pipeline smoke. This can take a few minutes.")
     args = parser.parse_args()
 
     if args.production_release_check:
-        incompatible = args.feishu_read or args.full_smoke or args.notify_smoke or bool(args.table_key) or bool(args.env_file)
+        incompatible = args.full_smoke
         checks = [check_git_production_release(args.expected_head)]
         if incompatible:
             checks.append({
@@ -458,22 +315,10 @@ def main() -> int:
             })
         checks.extend([
             check_py_compile(),
-            check_ar020d_semantic_owner_gate(),
             check_exact_candidate_input_gate(),
             check_failure_qa_rules(),
             check_douyin_runtime_gate(),
-            check_feishu_receiver_node_tests(),
         ])
-        if checks[0]["ok"] and not incompatible:
-            checks.append(check_topic_card_production_release())
-        else:
-            checks.append({
-                "ok": False,
-                "name": "production Topic Card check-only/no-notify guard",
-                "returncode": 2,
-                "stdout": "",
-                "stderr": "Skipped because the production worktree/head contract failed.",
-            })
         summary = summarize(checks)
         summary.update({
             "mode": "production_release_check",
@@ -491,43 +336,14 @@ def main() -> int:
         check_git_dev(),
         check_git_production(),
         check_py_compile(),
-        check_ar020d_semantic_owner_gate(),
         check_exact_candidate_input_gate(),
         check_ar034_source_recovery_gate(),
         check_failure_qa_rules(),
         check_douyin_runtime_gate(),
-        check_feishu_receiver_node_tests(),
-        check_topic_card_guard(),
     ]
-
-    env_file = args.env_file or os.getenv("AI_ACCOUNT_RADAR_ENV_FILE") or os.getenv("ENV_FILE") or ""
-    if args.feishu_read:
-        if not env_file:
-            checks.append({
-                "ok": False,
-                "name": "staging/test Feishu read-only check",
-                "returncode": 2,
-                "stdout": "",
-                "stderr": "Pass --env-file .env.staging.local or set AI_ACCOUNT_RADAR_ENV_FILE.",
-            })
-        else:
-            table_keys = args.table_key or list(DEFAULT_FEISHU_READ_TABLE_KEYS)
-            checks.append(check_feishu_read(env_file, table_keys))
 
     if args.full_smoke:
         checks.append(check_daily_pipeline_full_smoke())
-
-    if args.notify_smoke:
-        if not env_file:
-            checks.append({
-                "ok": False,
-                "name": "failure QA notification smoke",
-                "returncode": 2,
-                "stdout": "",
-                "stderr": "Pass --env-file .env.staging.local or set AI_ACCOUNT_RADAR_ENV_FILE.",
-            })
-        else:
-            checks.append(check_qa_notification_smoke(env_file))
 
     summary = summarize(checks)
     print(json.dumps(summary, ensure_ascii=False, indent=2))

@@ -14,10 +14,8 @@ import content_sampler
 import daily_pipeline
 import run_daily_collection_job
 import topic_editorial_state_machine as machine
-import verify_today10_feishu_consistency as verifier
 import apply_operational_stage2_mapping as stage2_mapping
 import exact_candidate_input
-import push_today10_to_feishu as topic_writer
 
 
 FIELDS = [
@@ -37,62 +35,8 @@ class AR040ScheduledFlowTests(unittest.TestCase):
             "推荐日期": "2026-07-21",
         }
 
-    def test_topic_write_plan_is_url_independent_and_rerun_stable(self) -> None:
-        run_id = "run_20260721_160000_ar040_devproof"
-        rows = [
-            self.topic_row(run_id, "source-nonempty", "candidate-nonempty", "https://unsupported.invalid/item"),
-            self.topic_row(run_id, "source-empty", "candidate-empty"),
-            self.topic_row(run_id, "source-survivor", "candidate-survivor", "https://example.com/item"),
-        ]
-        updates, creates = topic_writer.plan_topic_writes([], rows)
-        self.assertEqual(updates, [])
-        self.assertEqual(creates, rows)
-        remote = [
-            {"record_id": f"rec-{index}", "fields": dict(row)}
-            for index, row in enumerate(rows, start=1)
-        ]
-        second_updates, second_creates = topic_writer.plan_topic_writes(remote, rows)
-        self.assertEqual(second_creates, [])
-        self.assertEqual([record["record_id"] for record, _row in second_updates], ["rec-1", "rec-2", "rec-3"])
-        empty_record = next(record for record, row in second_updates if not row["来源链接"])
-        self.assertEqual(empty_record["record_id"], "rec-2")
-        self.assertEqual(
-            [topic_writer.topic_candidate_business_identity(row) for row in rows],
-            [topic_writer.topic_candidate_business_identity(record["fields"]) for record in remote],
-        )
 
-    def test_topic_write_plan_distinguishes_empty_urls_and_exact_runs(self) -> None:
-        run_a = "run_20260721_160001_ar040_devproof"
-        run_b = "run_20260721_160002_ar040_devproof"
-        empty_a = self.topic_row(run_a, "source-a", "same title")
-        empty_b = self.topic_row(run_a, "source-b", "same title")
-        remote = [{"record_id": "rec-a", "fields": dict(empty_a)}]
-        updates, creates = topic_writer.plan_topic_writes(remote, [empty_a, empty_b])
-        self.assertEqual([record["record_id"] for record, _row in updates], ["rec-a"])
-        self.assertEqual(creates, [empty_b])
 
-        same_title_other_run = self.topic_row(run_b, "source-a", "same title")
-        same_url_other_run = self.topic_row(run_b, "source-c", "different title", "https://example.com/shared")
-        same_url_run_a = self.topic_row(run_a, "source-c", "different title", "https://example.com/shared")
-        updates, creates = topic_writer.plan_topic_writes(
-            remote + [{"record_id": "rec-url-a", "fields": dict(same_url_run_a)}],
-            [same_title_other_run, same_url_other_run],
-        )
-        self.assertEqual(updates, [])
-        self.assertEqual(creates, [same_title_other_run, same_url_other_run])
-
-    def test_topic_write_plan_stops_on_duplicate_remote_identity_before_writes(self) -> None:
-        row = self.topic_row("run_20260721_160003_ar040_devproof", "source", "candidate")
-        records = [
-            {"record_id": "rec-1", "fields": dict(row)},
-            {"record_id": "rec-2", "fields": dict(row)},
-        ]
-        with mock.patch.object(topic_writer, "update_existing_top10") as update, \
-                mock.patch.object(topic_writer, "batch_create") as create:
-            with self.assertRaisesRegex(RuntimeError, "topic_candidate_remote_identity_ambiguous"):
-                topic_writer.plan_topic_writes(records, [row])
-        update.assert_not_called()
-        create.assert_not_called()
 
     def test_owned_collection_artifact_keeps_display_url_without_network_open(self) -> None:
         row = {
@@ -116,58 +60,6 @@ class AR040ScheduledFlowTests(unittest.TestCase):
         self.assertEqual(items[0].fetch_method, "owned_staging_input")
         self.assertEqual(items[0].fetch_status, "success")
 
-    def test_owned_ordinary_url_presence_does_not_change_skill_pool_eligibility(self) -> None:
-        base = {
-            "来源类型": "公众号文章",
-            "平台": "Web",
-            "账号名/公众号名": "controlled",
-            "正文/字幕/简介片段": "内容团队把 AI Agent 放进真实流程，包含输入、执行、复核、失败恢复和交付验收。",
-            "抓取方式": "owned_staging_input",
-            "抓取状态": "success",
-        }
-        rows = [
-            {**base, "内容标题": "paired trusted artifact A", "内容链接": "https://unsupported.invalid/ordinary", "内容指纹": "paired-nonempty"},
-            {**base, "内容标题": "paired trusted artifact B", "内容链接": "", "内容指纹": "paired-empty"},
-        ]
-        with mock.patch.object(content_sampler, "load_json", return_value={"sources": []}), \
-                mock.patch.object(content_sampler, "load_manual_items", return_value=rows), \
-                mock.patch.object(content_sampler, "extract_article") as extract_article:
-            items, _logs = content_sampler.collect_items(False, Path("/tmp/paired.jsonl"))
-        extract_article.assert_not_called()
-        run_id = "run_20260721_123700_ar040_devproof"
-        read_back = [
-            {"fields": {"内容指纹": item.fingerprint, "运行批次": run_id}}
-            for item in items
-        ]
-        ledger_identity = content_sampler.verify_content_ledger_readback(items, read_back, run_id)
-        self.assertEqual(ledger_identity["planned_count"], 2)
-        self.assertEqual(ledger_identity["matched_count"], 2)
-        self.assertEqual(ledger_identity["run_id"], run_id)
-        candidates = []
-        for item in items:
-            candidate = content_sampler.topic_from_breakdown(content_sampler.breakdown(item), item)
-            content_sampler.ensure_publish_metadata(candidate, item)
-            content_sampler.editorial_judgement(candidate, item)
-            candidates.append(candidate)
-        selected = content_sampler.select_skill_review_candidates(candidates)
-        self.assertEqual({row["内容指纹"] for row in selected}, {"paired-nonempty", "paired-empty"})
-        by_fp = {row["内容指纹"]: row for row in selected}
-        self.assertEqual(by_fp["paired-nonempty"]["来源链接"], "https://unsupported.invalid/ordinary")
-        self.assertEqual(by_fp["paired-empty"]["来源链接"], "")
-        for row in selected:
-            self.assertEqual(row["候选来源方式"], "可信采集产物")
-            self.assertEqual(row["抓取方式"], "owned_staging_input")
-            self.assertNotEqual(row["是否有足够内容支撑"], "不足")
-
-        state_rows = [
-            {field: row.get(field, "") for field in FIELDS}
-            for row in selected
-        ]
-        temp, _root, result, state = self.prepare(state_rows)
-        self.addCleanup(temp.cleanup)
-        self.assertEqual(result["candidates"], 2)
-        self.assertEqual(result["source_open_calls"], 0)
-        self.assertEqual(len(machine.candidate_rows_from_state(state)), 2)
 
     def test_exact_candidate_input_accepts_owned_ar040_devproof_run(self) -> None:
         self.assertIsNotNone(
@@ -222,15 +114,12 @@ class AR040ScheduledFlowTests(unittest.TestCase):
         pipeline = commands[-1]
         self.assertIn("daily_pipeline.py", " ".join(pipeline))
         self.assertIn("--defer-editorial", pipeline)
-        self.assertIn("--resolve-url-intake", pipeline)
+        self.assertNotIn("--resolve-url-intake", pipeline)
+        self.assertNotIn("--write-feishu", pipeline)
         self.assertIn("--fetch-wechat-public-fulltext", pipeline)
         self.assertNotIn("--owned-source-input-only", pipeline)
         self.assertNotIn("--douyin-artifact-result", pipeline)
 
-    def test_staging_verifier_uses_explicit_topic_table_id(self) -> None:
-        source = Path(verifier.__file__).read_text(encoding="utf-8")
-        self.assertIn("configured_table_id(tables_by_name, TARGET_TABLE_KEY)", source)
-        self.assertNotIn("resolve_table_id(tables_by_name, TARGET_TABLE_KEY)", source)
 
     def test_stage2_asset_is_candidate_specific(self) -> None:
         fields = stage2_mapping.mapping({
@@ -261,19 +150,6 @@ class AR040ScheduledFlowTests(unittest.TestCase):
         self.assertEqual(topic["原始发布文案"], "真实页面自有响应作品文案")
         self.assertEqual(topic["平台"], "抖音")
 
-    def test_content_ledger_readback_carries_verified_run_identity(self) -> None:
-        item = content_sampler.ContentItem(
-            source_type="AI热点", platform="Web", account_name="source",
-            title="title", url="https://example.com/item", content_shape="article",
-            cover_text="", body_snippet="body", published_at="", comment_questions="",
-            ocr_text="", fetch_method="owned", fetch_status="success", failure_reason="",
-            fingerprint="fp-1",
-        )
-        read_back = [{"fields": {"内容指纹": "fp-1", "运行批次": "run_20260721_123700_ar040_devproof"}}]
-        result = content_sampler.verify_content_ledger_readback(
-            [item], read_back, "run_20260721_123700_ar040_devproof",
-        )
-        self.assertEqual(result["run_id"], "run_20260721_123700_ar040_devproof")
 
     def prepare(self, rows: list[dict[str, str]], *, assert_no_open: bool = True):
         temp = tempfile.TemporaryDirectory()
@@ -325,37 +201,7 @@ class AR040ScheduledFlowTests(unittest.TestCase):
         successes = [record for record in state["stages"]["source_open"]["candidates"].values() if record["status"] == "completed"]
         self.assertEqual((len(failures), len(successes)), (0, 2))
 
-    def test_preflight_checks_only_core_runtime_dependencies(self) -> None:
-        env = {
-            "AI_ACCOUNT_RADAR_ENV": "staging",
-            "FEISHU_APP_ID": "id", "FEISHU_APP_SECRET": "secret", "FEISHU_BASE_APP_TOKEN": "base",
-            "FEISHU_TOPIC_TABLE_ID": "topic", "FEISHU_CARD_RECEIVE_TARGETS": "open_id:test",
-        }
-        result = preflight.evaluate_preflight(
-            "card", environ=env, check_network=True,
-            resolver=lambda *_args, **_kwargs: [(None, None, None, None, None)],
-            path_probe=lambda _path: True,
-        )
-        self.assertTrue(result["ok"])
-        self.assertEqual([], result["classifications"])
-        self.assertNotIn("optional_telemetry_available", result)
-        blocked = preflight.evaluate_preflight(
-            "card", environ=env, check_network=True,
-            resolver=mock.Mock(side_effect=OSError("dns down")), path_probe=lambda _path: True,
-        )
-        self.assertFalse(blocked["ok"])
-        self.assertIn("core_external_write_unavailable", blocked["blocking_reasons"])
-        self.assertEqual(blocked["external_calls"], 0)
 
-    def test_staging_requires_explicit_resources(self) -> None:
-        result = preflight.evaluate_preflight(
-            "collection",
-            environ={"AI_ACCOUNT_RADAR_ENV": "staging", "FEISHU_APP_ID": "id", "FEISHU_APP_SECRET": "secret", "FEISHU_BASE_APP_TOKEN": "base"},
-            path_probe=lambda _path: True,
-        )
-        self.assertFalse(result["ok"])
-        self.assertIn("FEISHU_SOURCE_TABLE_ID", result["missing_environment_keys"])
-        self.assertIn("FEISHU_CONTENT_TABLE_ID", result["missing_environment_keys"])
 
 
 if __name__ == "__main__":
