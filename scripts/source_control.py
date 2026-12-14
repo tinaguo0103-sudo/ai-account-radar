@@ -9,7 +9,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 
@@ -688,16 +688,20 @@ class SourceControl:
     def get_douyin_risk_state(self, run_id: str | None = None) -> dict[str, Any]:
         self.initialize()
         with self.connect() as db:
-            state = db.execute("SELECT * FROM douyin_risk_state WHERE singleton_id=1").fetchone()
-            if run_id and not RUN_RE.fullmatch(run_id):
-                raise SourceControlError("wrong_run")
-            if run_id and state and str(state["run_id"]) != run_id:
-                raise SourceControlError("douyin_risk_run_mismatch")
-            exact_run = run_id or (str(state["run_id"]) if state else "")
-            checkpoints = [dict(row) for row in db.execute(
-                "SELECT * FROM douyin_run_checkpoints WHERE run_id=? ORDER BY ordinal,source_id",
-                (exact_run,),
-            )] if exact_run else []
+            return self._douyin_risk_snapshot(db, run_id)
+
+    @staticmethod
+    def _douyin_risk_snapshot(db: sqlite3.Connection, run_id: str | None) -> dict[str, Any]:
+        state = db.execute("SELECT * FROM douyin_risk_state WHERE singleton_id=1").fetchone()
+        if run_id and not RUN_RE.fullmatch(run_id):
+            raise SourceControlError("wrong_run")
+        if run_id and state and str(state["run_id"]) != run_id:
+            raise SourceControlError("douyin_risk_run_mismatch")
+        exact_run = run_id or (str(state["run_id"]) if state else "")
+        checkpoints = [dict(row) for row in db.execute(
+            "SELECT * FROM douyin_run_checkpoints WHERE run_id=? ORDER BY ordinal,source_id",
+            (exact_run,),
+        )] if exact_run else []
         return {
             "ok": True,
             "state": dict(state) if state else {
@@ -709,33 +713,37 @@ class SourceControl:
         }
 
     def confirm_douyin_verification(
-        self, run_id: str, profile_identity: str, preflight_state: str
+        self, run_id: str, profile_identity: str, preflight_state: str,
+        *, start_resume: Callable[[], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        current = self.get_douyin_risk_state(run_id)
-        state = current["state"]
-        if state["run_id"] != run_id:
-            raise SourceControlError("douyin_risk_run_mismatch")
-        if state["profile_identity"] != profile_identity:
-            raise SourceControlError("douyin_profile_identity_mismatch")
-        if state["status"] == "completed":
-            return current
-        if preflight_state != "session_verified":
-            return current
-        rows = [
-            {
-                "source_id": row["source_id"],
-                "status": "pending" if row["status"] == "not_attempted_waiting_manual_verification" else row["status"],
-                "artifact_sha256": row["artifact_sha256"],
-                "artifact_count": row["artifact_count"],
-                "ordinal": row["ordinal"],
-            }
-            for row in current["checkpoints"]
-        ]
-        return self.record_douyin_checkpoint(
-            run_id,
-            profile_identity,
-            rows,
-            risk_status="resume_ready",
-            preflight_state=preflight_state,
-            notification_status=state["notification_status"],
-        )
+        self.initialize()
+        with self.connect() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self._douyin_risk_snapshot(db, run_id)
+            state = current["state"]
+            if not run_id or state["run_id"] != run_id:
+                raise SourceControlError("douyin_risk_run_mismatch")
+            if state["profile_identity"] != profile_identity:
+                raise SourceControlError("douyin_profile_identity_mismatch")
+            if preflight_state != "session_verified":
+                return {**current, "claimed": False}
+
+            timestamp = now()
+            claim = db.execute(
+                """UPDATE douyin_risk_state SET status='resume_ready',reason='',preflight_state=?,updated_at=?
+                WHERE singleton_id=1 AND run_id=? AND profile_identity=? AND status='waiting_manual_verification'""",
+                (preflight_state, timestamp, run_id, profile_identity),
+            )
+            if claim.rowcount != 1:
+                return {**current, "claimed": False}
+            db.execute(
+                """UPDATE douyin_run_checkpoints SET status='pending',updated_at=?
+                WHERE run_id=? AND status='not_attempted_waiting_manual_verification'""",
+                (timestamp, run_id),
+            )
+            result = self._douyin_risk_snapshot(db, run_id)
+            result["claimed"] = True
+            # 预检在事务外执行。只有认领者启动进程，启动抛错时连同检查点一起回滚。
+            if start_resume is not None:
+                result["resume"] = start_resume()
+            return result

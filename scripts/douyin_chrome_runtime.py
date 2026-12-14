@@ -51,6 +51,7 @@ def listener_pids(port: int) -> list[int]:
         text=True,
         capture_output=True,
         check=False,
+        timeout=5,
     )
     if result.returncode not in (0, 1):
         raise RuntimeError(f"lsof_failed:{result.stderr.strip()}")
@@ -62,6 +63,7 @@ def process_open_file_names(pid: int) -> list[str]:
         ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-Fn"],
         capture_output=True,
         check=False,
+        timeout=5,
     )
     if result.returncode != 0:
         raise RuntimeError(f"lsof_open_files_failed:{os.fsdecode(result.stderr).strip()}")

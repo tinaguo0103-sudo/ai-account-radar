@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from collection_process import STEP_TIMEOUT, install_termination_handler, run_collection
 from douyin_video_understanding import (
     apply_policy_decisions,
     budget_selection,
@@ -47,6 +48,15 @@ RUNTIME_CONFIG_ENV = "DOUYIN_VIDEO_RUNTIME_CONFIG"
 
 class ProducerError(RuntimeError):
     pass
+
+
+def run_video_collection(command: list[str], stage: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return run_collection(command, timeout=STEP_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise ProducerError(f"{stage}_timeout") from exc
+    except OSError as exc:
+        raise ProducerError(f"{stage}_error:{type(exc).__name__}") from exc
 
 
 def file_hash(path: Path) -> str:
@@ -1006,22 +1016,25 @@ def load_discovery_payload(
         query = str(getattr(args, "search_query", "") or "").strip()
         if query:
             command.extend(["--query", query])
-        result = subprocess.run(command, text=True, capture_output=True)
-        if result.returncode:
-            try:
-                error = json.loads(result.stdout).get("error")
-            except (ValueError, AttributeError):
-                error = "discovery_failed"
+        try:
+            result = run_video_collection(command, "video_discovery")
+            if result.returncode:
+                try:
+                    error = json.loads(result.stdout).get("error")
+                except (ValueError, AttributeError):
+                    error = "discovery_failed"
+                raise ProducerError(str(error or "discovery_failed"))
+        except ProducerError as error:
             atomic_json(
                 discovery_path.with_name("discovery.failure.json"),
                 {
                     "run_id": run_id,
                     "status": "failed",
-                    "failure": str(error or "discovery_failed"),
+                    "failure": str(error),
                     "substitute_count": 0,
                 },
             )
-            raise ProducerError(str(error or "discovery_failed"))
+            raise
         payload = json.loads(discovery_path.read_text())
     elif mode == "qa-fixture":
         if not args.discovery_fixture:
@@ -1156,10 +1169,10 @@ def produce(
         )
         atomic_json(resolver_input, [by_id[identity] for identity in sorted(unresolved) if identity in by_id])
         if not resolver_output.is_file():
-            resolution = subprocess.run([
+            resolution = run_video_collection([
                 "node", str(MEDIA_RESOLVER), "--cdp", args.cdp,
                 "--input", str(resolver_input), "--output", str(resolver_output),
-            ], text=True, capture_output=True)
+            ], "media_resolution")
             if resolution.returncode:
                 try:
                     error = json.loads(resolution.stdout).get("error")
@@ -1345,4 +1358,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    install_termination_handler()
     raise SystemExit(main())

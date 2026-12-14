@@ -8,6 +8,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
+import douyin_video_understanding_producer as producer
 from daily_workflow import DailyWorkflow
 from run_daily_workflow import (
     collect_with_checkpoint,
@@ -308,15 +309,23 @@ class TodayHotspotRecallTest(unittest.TestCase):
             "today_new_identity_missing",
         )
 
-    def test_discovery_default_is_readable_query_portfolio(self):
-        source = Path(__file__).with_name("douyin_video_discovery.mjs").read_text()
-        for role in ("today_release", "real_test", "workflow_change", "creator_business"):
-            self.assertIn(f'role: "{role}"', source)
-        self.assertNotIn('deriveSearchQuery(captured, "AI 工具 人工智能"', source)
-        producer = Path(__file__).with_name(
-            "douyin_video_understanding_producer.py"
-        ).read_text()
-        self.assertNotIn('or "AI 工作流|AI 工具 实测|AI Agent 应用"', producer)
+    def test_discovery_only_overrides_queries_when_supplied(self):
+        def discover(command, stage):
+            self.assertEqual(stage, "video_discovery")
+            target = Path(command[command.index("--output") + 1])
+            target.parent.mkdir(parents=True)
+            target.write_text(json.dumps({"status": "completed", "candidates": []}))
+            return Namespace(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            producer, "run_video_collection", side_effect=discover,
+        ) as runner:
+            args = Namespace(mode="normal", cdp="http://fixture.invalid", search_query="")
+            producer.load_discovery_payload(args, "default", Path(tmp))
+            self.assertNotIn("--query", runner.call_args.args[0])
+            args.search_query = "AI 现场 | 动手实测"
+            producer.load_discovery_payload(args, "custom", Path(tmp))
+            self.assertEqual(runner.call_args.args[0][-2:], ["--query", args.search_query])
 
     def test_page_owned_media_identity_is_preserved_without_browser_resolution(self):
         facts = normalize_page_owned_facts({

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,9 +28,15 @@ class RiskControlTest(unittest.TestCase):
         ]
         for returncode, payload, expected in matrix:
             with self.subTest(payload=payload), mock.patch.object(
-                source_control_http.subprocess, "run", return_value=Result(returncode, payload)
+                source_control_http, "run_collection", return_value=Result(returncode, payload)
             ):
                 self.assertEqual(source_control_http.run_preflight()["ok"], expected)
+
+    def test_preflight_timeout_leaves_confirmation_unverified(self):
+        with mock.patch.object(source_control_http, "run_collection", side_effect=subprocess.TimeoutExpired("probe", 35)):
+            result = source_control_http.run_preflight()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "login_preflight_timeout")
 
     def test_foreground_action_uses_exact_fixed_profile_command(self):
         with mock.patch.object(
@@ -45,17 +52,21 @@ class RiskControlTest(unittest.TestCase):
     def test_resume_uses_exact_run_and_database_without_shell(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             run_id = "run_20260726_080000"
-            run_root = source_control_http.ROOT / "output" / "runs" / run_id / "sources" / "douyin"
-            with mock.patch.object(Path, "is_dir", return_value=True), mock.patch.object(
-                Path, "open", mock.mock_open()
-            ), mock.patch.object(source_control_http.subprocess, "Popen") as popen:
+            root = Path(tmpdir).resolve()
+            run_root = root / run_id / "sources" / "douyin"
+            run_root.mkdir(parents=True)
+            (run_root / "source_plan_config.json").write_text("{}")
+            with mock.patch.object(source_control_http.subprocess, "Popen") as popen:
                 popen.return_value.pid = 4321
-                result = source_control_http.start_exact_resume(run_id, Path(tmpdir) / "source.sqlite3")
+                result = source_control_http.start_exact_resume(run_id, root / "source.sqlite3", root)
+            self.assertTrue((run_root / "manual_resume.log").is_file())
         self.assertEqual(result["status"], "resuming")
         kwargs = popen.call_args.kwargs
         command = popen.call_args.args[0]
         self.assertFalse(kwargs.get("shell", False))
         self.assertIn(run_id, command)
+        self.assertEqual(command[command.index("--artifact-root") + 1], str(root))
+        self.assertEqual(command[command.index("--source-db") + 1], str(root / "source.sqlite3"))
         self.assertIn("resume_douyin_risk_run.py", " ".join(command))
 
 

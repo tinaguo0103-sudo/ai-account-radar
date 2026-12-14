@@ -219,38 +219,6 @@ def progress_event(
     return event
 
 
-def batch_progress_events(
-    batch: list[dict[str, Any]],
-    *,
-    status: str,
-    stage: str,
-    note: str,
-    batch_index: int,
-    batch_id: str,
-    start_candidate_index: int,
-) -> list[dict[str, Any]]:
-    return [
-        progress_event(
-            status=status,
-            stage=stage,
-            note=note,
-            batch_index=batch_index,
-            batch_id=batch_id,
-            candidate_index=start_candidate_index + offset,
-            row=row,
-        )
-        for offset, row in enumerate(batch)
-    ]
-
-
-def reset_progress(out_dir: Path, *, resume: bool, aggregate_only: bool) -> None:
-    if resume or aggregate_only:
-        return
-    progress_path = out_dir / "skill_replay_progress.csv"
-    if progress_path.exists():
-        progress_path.unlink()
-
-
 def timeout_seconds(args: argparse.Namespace) -> int:
     return int(getattr(args, "batch_timeout_seconds", 0) or getattr(args, "timeout", 0) or 0)
 
@@ -347,21 +315,6 @@ def batch_meta_path(out_dir: Path, batch_id: str) -> Path:
     return batch_path(out_dir, batch_id) / "meta.json"
 
 
-def batch_output_path(out_dir: Path, batch_id: str) -> Path:
-    return batch_path(out_dir, batch_id) / "skill_rows.csv"
-
-
-def completed_batch_rows(out_dir: Path, batch_id: str) -> list[dict[str, str]]:
-    meta_path = batch_meta_path(out_dir, batch_id)
-    rows_path = batch_output_path(out_dir, batch_id)
-    if not meta_path.exists() or not rows_path.exists():
-        return []
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    if meta.get("status") != "success":
-        return []
-    return read_csv(rows_path)
-
-
 def completed_rows_match_rank_lock(rows: list[dict[str, str]], decisions: list[dict[str, Any]]) -> bool:
     if len(rows) != len(decisions):
         return False
@@ -376,24 +329,6 @@ def completed_rows_match_rank_lock(rows: list[dict[str, str]], decisions: list[d
             if str(row.get(field, "") or "") != str(value or ""):
                 return False
     return True
-
-
-def stage1_decisions_path(out_dir: Path, batch_id: str) -> Path:
-    return batch_path(out_dir, batch_id) / "stage1_decisions.json"
-
-
-def completed_stage1_decisions(out_dir: Path, batch_id: str) -> list[dict[str, Any]]:
-    path = stage1_decisions_path(out_dir, batch_id)
-    if not path.exists():
-        return []
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(payload, list):
-        return payload
-    return []
-
-
-def write_batch_meta(out_dir: Path, batch_id: str, payload: dict[str, Any]) -> None:
-    write_json(batch_meta_path(out_dir, batch_id), payload)
 
 
 def batch_slices(pool: list[dict[str, Any]], batch_size: int) -> list[tuple[int, int, list[dict[str, Any]]]]:
@@ -465,27 +400,6 @@ def run_skill_batches(
         "Legacy replay engines are legacy-disabled. Use topic_editorial_state_machine.py "
         "with execution_surface=current_codex_task."
     )
-
-
-def load_completed_batch_outputs(out_dir: Path) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    batch_root = out_dir / "batches"
-    rows: list[dict[str, str]] = []
-    metas: list[dict[str, Any]] = []
-    for meta_path in sorted(batch_root.glob("batch_*/meta.json")):
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        metas.append(meta)
-        if meta.get("status") == "success":
-            batch_rows = read_csv(meta_path.parent / "skill_rows.csv")
-            rows.extend(batch_rows)
-            meta = {**meta, "engine_meta": final_engine_meta(meta.get("engine_meta", {}), batch_rows)}
-            metas[-1] = meta
-    return rows, {
-        "mode": "aggregate_existing_batches",
-        "batch_count": len(metas),
-        "completed_batch_count": sum(1 for meta in metas if meta.get("status") == "success"),
-        "failed_batch_count": sum(1 for meta in metas if meta.get("status") == "failed"),
-        "batches": metas,
-    }
 
 
 def refresh_engine_meta_with_final_rows(engine_meta: dict[str, Any], final_rows: list[dict[str, Any]], out_dir: Path) -> dict[str, Any]:
@@ -1067,7 +981,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="AR-020D artifact helpers; no standalone editorial execution mode.")
     parser.parse_args()
     parser.error("Use topic_editorial_state_machine.py. Legacy replay engines and aggregate execution are removed.")
-    return 2
 
 
 if __name__ == "__main__":

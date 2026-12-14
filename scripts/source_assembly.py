@@ -60,7 +60,7 @@ def _read_json(path: Path, reason: str) -> dict[str, Any]:
 
 def _read_jsonl(path: Path, reason: str) -> list[dict[str, Any]]:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").split("\n")
     except (OSError, UnicodeDecodeError):
         _fail(reason)
     values: list[dict[str, Any]] = []

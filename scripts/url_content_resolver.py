@@ -18,8 +18,6 @@ import html
 import json
 import os
 import re
-import sys
-import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
@@ -29,7 +27,6 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,33 +42,6 @@ DOUYIN_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 )
-CONTENT_INBOX_FIELDS = [
-    "标题",
-    "来源类型",
-    "来源名称",
-    "平台",
-    "链接",
-    "发布时间",
-    "采集时间",
-    "采集状态",
-    "失败原因",
-    "摘要/片段",
-    "作者/账号",
-    "内容指纹",
-    "正文/全文",
-    "正文长度",
-    "是否全文解析",
-    "原始payload路径",
-    "解析说明",
-    "运行日期",
-    "运行批次",
-    "是否本次新增",
-    "最近参与运行批次",
-    "最近采样日期",
-    "是否重复",
-    "处理状态",
-]
-URL_INBOX_WRITE_FIELDS = ["处理状态", "解析结果", "失败原因"]
 
 
 @dataclass
@@ -94,13 +64,6 @@ class ContentItem:
     content_fingerprint: str
     raw_text_length: int = 0
     body_truncated: str = ""
-
-
-@dataclass
-class IntakeRecord:
-    record_id: str
-    url: str
-    status: str
 
 
 class BlockTextParser(HTMLParser):
@@ -525,36 +488,6 @@ def read_file_urls(path: Path) -> list[str]:
     return [normalize_url(line) for line in path.read_text(encoding="utf-8").splitlines() if normalize_url(line)]
 
 
-
-
-
-
-def cell_text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, (int, float, bool)):
-        return str(value)
-    if isinstance(value, list):
-        parts: list[str] = []
-        for item in value:
-            if isinstance(item, dict):
-                parts.append(str(item.get("text") or item.get("name") or item.get("value") or ""))
-            else:
-                parts.append(cell_text(item))
-        return normalize_space(" ".join(part for part in parts if part))
-    if isinstance(value, dict):
-        return str(value.get("text") or value.get("name") or value.get("value") or "")
-    return str(value)
-
-
-
-
-
-
-
-
 def item_to_manual_row(item: ContentItem) -> dict[str, str]:
     return {
         "来源类型": item.source_type,
@@ -577,8 +510,6 @@ def item_to_manual_row(item: ContentItem) -> dict[str, str]:
     }
 
 
-
-
 def write_local_outputs(items: list[ContentItem], out_jsonl: Path, out_csv: Path) -> None:
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
     rows = [asdict(item) for item in items]
@@ -590,16 +521,6 @@ def write_local_outputs(items: list[ContentItem], out_jsonl: Path, out_csv: Path
     manual_path = out_jsonl.with_name(out_jsonl.stem + "_manual.jsonl")
     manual_rows = [item_to_manual_row(item) for item in items]
     manual_path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in manual_rows) + ("\n" if manual_rows else ""), encoding="utf-8")
-
-
-
-
-
-
-
-
-
-
 
 
 def main() -> int:
@@ -614,10 +535,6 @@ def main() -> int:
     args = parser.parse_args()
 
     urls: list[str] = []
-    intake_records: list[IntakeRecord] = []
-    url_inbox_table_id = ""
-    token = ""
-    app_token = ""
     if args.file:
         urls.extend(read_file_urls(Path(args.file)))
     urls.extend(normalize_url(url) for url in args.url if normalize_url(url))

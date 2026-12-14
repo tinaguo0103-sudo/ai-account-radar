@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import datetime as dt
 import fcntl
 import hashlib
@@ -20,8 +19,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from daily_workflow import DailyWorkflow, TERMINAL, WorkflowConflict, canonical
-from daily_pipeline import current_douyin_artifact
+from collection_process import PIPELINE_TIMEOUT, install_termination_handler, run_collection
+from daily_workflow import (
+    DailyWorkflow, TERMINAL, WorkflowConflict, artifact_state_dir, canonical, collection_has_failures, source_failed,
+)
+from daily_pipeline import PARTIAL_COLLECTION_EXIT, current_douyin_artifact, read_collection_csv
+from jsonl_input import read_jsonl
 from collected_artifact_adoption import adopt_collected_artifacts
 from douyin_video_understanding_producer import (
     ProducerError,
@@ -141,18 +144,22 @@ class WorkflowExecutionLock:
         self.handle = self.path.open("a+b")
         try:
             fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        except BaseException as exc:
             self.handle.close()
             self.handle = None
-            return False
+            if isinstance(exc, BlockingIOError):
+                return False
+            raise
         return True
 
     def release(self) -> None:
         if self.handle is None:
             return
-        fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
-        self.handle.close()
-        self.handle = None
+        try:
+            fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.handle.close()
+            self.handle = None
 
 
 def workflow_handoff_path(args: argparse.Namespace) -> Path:
@@ -489,40 +496,55 @@ def adapt_collection_rows(
     return output
 
 
+def configured_account_outcome(collection: dict[str, Any]) -> dict[str, Any]:
+    """抖音账号账本按本来源结果和补召回后的候选计算。"""
+    has_video = any(
+        row.get("discovery_source") == "configured_account" for row in collection.get("candidates", [])
+    )
+    failed = next((
+        row for row in collection.get("source_runs", [])
+        if str(row.get("source") or "").lower() == "douyin" and source_failed(row)
+    ), None)
+    status = "completed" if has_video else "completed_empty"
+    reason = ""
+    if failed:
+        status = "partial" if has_video or failed.get("status") == "partial" else "failed"
+        reason = failed.get("error_summary") or "account_failures_isolated"
+    elif not collection.get("source_runs") and collection.get("configured_account_status") in {"partial", "failed"}:
+        status = "partial" if has_video else collection["configured_account_status"]
+        reason = collection.get("configured_account_reason") or "account_failures_isolated"
+    return {**collection, "configured_account_status": status, "configured_account_reason": reason}
+
+
 def merge_exact_today_new_rows(
     collection: dict[str, Any],
     *,
     run_dir: Path,
     run_id: str,
+    required: bool = False,
 ) -> dict[str, Any]:
     """Promote exact-run new works before legacy topic filtering can drop them."""
     source_path = run_dir / "sources" / "current_run_rows.jsonl"
-    if not source_path.is_file():
-        return collection
+    if not required and "today_new_promotion" not in collection and not source_path.is_file():
+        return configured_account_outcome(collection) if "source_runs" in collection else collection
     page_owned_by_url = configured_account_facts(run_dir)
-    content = list(collection.get("content_items") or [])
-    candidates = list(collection.get("candidates") or [])
+    output = json.loads(json.dumps(collection, ensure_ascii=False))
+    content = output.get("content_items") or []
+    candidates = output.get("candidates") or []
     known_content_urls = {source_url(row) for row in content if source_url(row)}
     known_candidate_urls = {source_url(row) for row in candidates if source_url(row)}
     exclusions: list[dict[str, str]] = []
     encountered = 0
     promoted = 0
     already_present = 0
-    for index, line in enumerate(source_path.read_text(encoding="utf-8").splitlines()):
-        if not line.strip():
-            continue
-        try:
-            raw = json.loads(line)
-        except json.JSONDecodeError:
-            exclusions.append({
-                "item_id": f"today-new-row:{index}",
-                "reason": "today_new_row_invalid_json",
-            })
-            continue
+    first_runs = {}
+    issues = []
+    for index, raw in enumerate(read_jsonl(source_path, issues)):
         if raw.get("候选时态") != "today_new":
             continue
         encountered += 1
-        if raw.get("首次发现批次") != run_id or raw.get("运行批次") != run_id:
+        first_run = raw.get("first_run_id") or raw.get("首次发现批次")
+        if first_run != run_id or raw.get("首次发现批次", first_run) != run_id or raw.get("运行批次") != run_id:
             exclusions.append({
                 "item_id": f"today-new-row:{index}",
                 "reason": "today_new_wrong_run",
@@ -545,11 +567,14 @@ def merge_exact_today_new_rows(
             "run_id": run_id,
             "item_id": stable_item_id(row),
             "candidate_id": f"{stable_item_id(row)}::angle:{urllib.parse.quote(angle, safe='')}",
-            "discovery_source": "configured_account",
             "today_new": True,
             "source_title": str(row.get("内容标题") or row.get("title") or ""),
             "source_summary": str(row.get("正文/字幕/简介片段") or row.get("summary") or ""),
         })
+        if row.get("aweme_id"):
+            row["discovery_source"] = "configured_account"
+        if row.get("first_run_id"):
+            first_runs[url] = first_run
         if url not in known_content_urls:
             content.append(row)
             known_content_urls.add(url)
@@ -559,7 +584,15 @@ def merge_exact_today_new_rows(
             promoted += 1
         else:
             already_present += 1
-    output = json.loads(json.dumps(collection, ensure_ascii=False))
+    if first_runs:
+        for row in content + candidates:
+            first_run = first_runs.get(source_url(row))
+            if first_run:
+                row["first_run_id"] = first_run
+                row["首次发现批次"] = first_run
+    if issues:
+        output.setdefault("jsonl_issues", []).extend(issues)
+        output["status"] = "completed_with_failures"
     output["content_items"] = content
     output["candidates"] = candidates
     output["today_new_promotion"] = {
@@ -569,7 +602,7 @@ def merge_exact_today_new_rows(
         "already_present_count": already_present,
         "exclusions": exclusions,
     }
-    return output
+    return configured_account_outcome(output)
 
 
 def last_json_object(text: str) -> dict[str, Any]:
@@ -603,21 +636,7 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
         value["candidates"] = adapt_collection_rows(
             value["candidates"], run_dir=run_dir,
         )
-        configured_count = sum(
-            str(row.get("discovery_source") or "") == "configured_account"
-            for row in value["candidates"]
-        )
-        value.update({
-            "configured_account_status": (
-                "partial" if value["status"] == "completed_with_failures"
-                else ("completed" if configured_count else "completed_empty")
-            ),
-            "configured_account_reason": (
-                "account_failures_isolated"
-                if value["status"] == "completed_with_failures" else ""
-            ),
-            "configured_account_captured_at": args.business_date,
-        })
+        value["configured_account_captured_at"] = args.business_date
         return merge_exact_today_new_rows(
             value, run_dir=run_dir, run_id=args.run_id,
         )
@@ -629,48 +648,47 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     pipeline_command = [
         sys.executable, str(ROOT / "scripts/daily_pipeline.py"),
         "--run-id", args.run_id, "--business-date", args.business_date,
-        "--source-db", args.source_db,
+        "--source-db", str(args.source_db),
+        "--artifact-root", str(Path(args.artifact_root).resolve()),
         "--defer-editorial", "--no-feishu-runtime",
         "--fetch-wechat-public-fulltext",
     ]
     if args.source_package:
         pipeline_command.extend(["--source-package", args.source_package])
-    result = subprocess.run(
-        pipeline_command,
-        text=True, capture_output=True,
-    )
-    if result.returncode:
+    try:
+        result = run_collection(pipeline_command, timeout=PIPELINE_TIMEOUT, grace=6)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("collection_pipeline_timeout") from exc
+    if result.returncode not in (0, PARTIAL_COLLECTION_EXIT):
         raise RuntimeError(f"collection_failed:{result.returncode}")
     value = last_json_object(result.stdout)
+    # 整源失败仍需对调度报错，仅允许本批明确可交接的部分结果继续。
+    if result.returncode and not (
+        value.get("run_id") == args.run_id
+        and value.get("whole_source_failed") is True
+        and value.get("collection_status") == "completed_with_failures"
+        and (value.get("downstream_usable") is True or value.get("defer_for_recall") is True)
+    ):
+        raise RuntimeError(f"collection_failed:{result.returncode}")
     if value.get("run_id") not in {None, args.run_id}:
         raise WorkflowConflict("collection_wrong_run")
     run_dir = Path(str(value.get("run_output_dir") or "")).resolve()
     exact = Path(args.artifact_root).resolve() / args.run_id
     if run_dir != exact:
         raise WorkflowConflict("collection_run_path_mismatch")
-    with (run_dir / "content_items.csv").open(encoding="utf-8-sig", newline="") as handle:
-        content = adapt_collection_rows(list(csv.DictReader(handle)), run_dir=run_dir)
-    with (run_dir / "today_10_topics.csv").open(encoding="utf-8-sig", newline="") as handle:
-        candidates = adapt_collection_rows(list(csv.DictReader(handle)), run_dir=run_dir)
-    configured_count = sum(
-        str(row.get("discovery_source") or "") == "configured_account"
-        for row in candidates
-    )
-    configured_status = (
-        "partial" if str(value.get("collection_status") or "").endswith("_with_failures")
-        else ("completed" if configured_count else "completed_empty")
-    )
+    content = adapt_collection_rows(read_collection_csv(run_dir / "content_items.csv"), run_dir=run_dir)
+    candidates = adapt_collection_rows(read_collection_csv(run_dir / "today_10_topics.csv"), run_dir=run_dir)
+    partial = collection_has_failures(value)
     return merge_exact_today_new_rows({
         "run_id": args.run_id, "business_date": args.business_date,
-        "status": value.get("collection_status", "completed"),
+        "status": "completed_with_failures" if partial else value.get("collection_status", "completed"),
         "content_items": content, "candidates": candidates,
         "source_runs": value.get("source_outcomes", []),
-        "configured_account_status": configured_status,
-        "configured_account_reason": (
-            "account_failures_isolated" if configured_status == "partial" else ""
-        ),
+        "source_failure_count": value.get("source_failure_count", 0),
+        "jsonl_issues": value.get("jsonl_issues", []),
+        "source_package_input_sha256": value.get("source_package_input_sha256", ""),
         "configured_account_captured_at": str(value.get("generated_at") or ""),
-    }, run_dir=run_dir, run_id=args.run_id)
+    }, run_dir=run_dir, run_id=args.run_id, required=True)
 
 
 def candidate_angle(candidate: dict[str, Any]) -> str:
@@ -1083,7 +1101,7 @@ def normalize_source_ledger(
             raise WorkflowConflict("source_ledger_provenance_conflict")
     if not any(row["attempted"] for row in by_source.values()):
         raise WorkflowConflict("all_sources_unattempted")
-    if not video_candidates:
+    if not video_candidates and not collection.get("candidates"):
         raise WorkflowConflict("all_sources_without_safe_candidates")
     return [by_source[source] for source in SOURCE_LEDGER_NAMES]
 
@@ -2484,7 +2502,7 @@ def collect_with_checkpoint(args: argparse.Namespace) -> dict[str, Any]:
                 package = import_source_package(
                     source_package_path, run_id=args.run_id,
                     business_date=args.business_date,
-                    run_root=ROOT / "output" / "runs" / args.run_id,
+                    run_root=path.parent,
                     runtime_config=SourceControl(args.source_db).export_runtime_config(),
                 )
                 existing_digest = str(value.get("source_package_input_sha256") or "")
@@ -2553,8 +2571,8 @@ def main() -> int:
     parser.add_argument("--status-only", action="store_true")
     parser.add_argument("--terminal-refresh", action="store_true")
     parser.add_argument("--scripts-only-terminal-refresh", action="store_true")
-    parser.add_argument("--workflow-db", type=Path, default=ROOT / "output/state/daily_workflow.sqlite3")
-    parser.add_argument("--source-db", default=str(ROOT / "output/state/source_control.sqlite3"))
+    parser.add_argument("--workflow-db", type=Path)
+    parser.add_argument("--source-db", type=Path)
     parser.add_argument("--artifact-root", type=Path, default=ROOT / "output/runs")
     parser.add_argument("--collection-fixture")
     parser.add_argument("--source-package", help="Validated exact-run public source package directory.")
@@ -2574,6 +2592,10 @@ def main() -> int:
     parser.add_argument("--search-query", default="")
     parser.add_argument("--cdp", default="http://127.0.0.1:9333")
     args = parser.parse_args()
+    args.artifact_root = args.artifact_root.resolve()
+    state_dir = artifact_state_dir(args.artifact_root)
+    args.workflow_db = (args.workflow_db or state_dir / "daily_workflow.sqlite3").resolve()
+    args.source_db = (args.source_db or state_dir / "source_control.sqlite3").resolve()
     if args.source_package and (args.collection_fixture or args.adopt_collected_artifacts):
         parser.error("--source-package cannot be combined with a collection fixture or adopted artifacts")
     if args.scripts_only_terminal_refresh:
@@ -2772,7 +2794,7 @@ def main() -> int:
             stage_status = (
                 "in_progress"
                 if model_owned_funnel and collection.get("candidates")
-                else "completed_with_failures" if collection["item_failures"] else (
+                else "completed_with_failures" if collection_has_failures(collection) else (
                     "completed" if collection["content_items"] else "completed_empty"
                 )
             )
@@ -2860,7 +2882,7 @@ def main() -> int:
                 screening_rows=screening_rows,
             )
             collection_status = (
-                "completed_with_failures" if collection["item_failures"]
+                "completed_with_failures" if collection_has_failures(collection)
                 else "completed"
             )
             workflow.commit_stage(
@@ -2939,7 +2961,7 @@ def main() -> int:
             }
             if collection_stage and collection_stage["status"] == "in_progress":
                 collection_status = (
-                    "completed_with_failures" if collection["item_failures"]
+                    "completed_with_failures" if collection_has_failures(collection)
                     else "completed"
                 )
                 workflow.commit_stage(
@@ -3120,10 +3142,7 @@ def main() -> int:
                 "completed_with_failures" if scripts.get("failures") else "completed",
             )
             scripts_finalized = True
-        failures = (
-            len(collection.get("item_failures", []))
-            + len(scripts.get("failures", []))
-        )
+        failures = collection_has_failures(collection) or scripts.get("failures")
         status = "completed_with_failures" if failures else (
             "completed" if collection["content_items"] else "completed_empty"
         )
@@ -3180,9 +3199,14 @@ def main() -> int:
             print(json.dumps({"ok": False, "error": error}, ensure_ascii=False))
         return 2
     finally:
-        if execution_lock is not None:
-            execution_lock.release()
+        try:
+            if workflow is not None:
+                workflow.db.close()
+        finally:
+            if execution_lock is not None:
+                execution_lock.release()
 
 
 if __name__ == "__main__":
+    install_termination_handler()
     raise SystemExit(main())

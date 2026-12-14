@@ -1,10 +1,32 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { writeAtomicJson } from "./atomic_json.mjs";
 import {
   buildSourceLedger,
+  discoveryQueries,
   normalizePageOwnedCandidate,
   normalizeVisibleCard,
 } from "./douyin_video_discovery.mjs";
+
+const portfolio = discoveryQueries("");
+assert.deepEqual(portfolio.map(({ role }) => role), [
+  "today_release", "real_test", "workflow_change", "creator_business",
+]);
+assert.ok(portfolio.every(({ query }) => query && query !== "AI 工具 人工智能"));
+assert.deepEqual(discoveryQueries(" 甲 | 乙 || 丙 | 丁 | 戊 ").map(({ query }) => query), ["甲", "乙", "丙", "丁"]);
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), "discovery-json-"));
+try {
+  const target = path.join(directory, "artifacts", "discovery.json");
+  writeAtomicJson(target, { count: 1 });
+  writeAtomicJson(target, { count: 2 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), { count: 2 });
+  assert.deepEqual(fs.readdirSync(path.dirname(target)), ["discovery.json"]);
+} finally {
+  fs.rmSync(directory, { recursive: true });
+}
 
 const owned = normalizePageOwnedCandidate({
   aweme_id: "7660000000000000001",

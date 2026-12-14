@@ -94,13 +94,14 @@ def preflight(port: int, profile: Path, runner=subprocess.run) -> tuple[int, dic
     }
     if not identity.ok:
         return 3, payload
-    result = runner(
-        ["node", str(ROOT / "scripts" / "douyin_login_dom_probe.mjs"), "--cdp", f"http://127.0.0.1:{port}"],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        result = runner(
+            ["node", str(ROOT / "scripts" / "douyin_login_dom_probe.mjs"), "--cdp", f"http://127.0.0.1:{port}"],
+            cwd=ROOT, text=True, capture_output=True, check=False, timeout=18,
+        )
+    except subprocess.TimeoutExpired:
+        payload.update(status="browser_readiness_inconclusive", error="dom_probe_timeout")
+        return 4, payload
     login, parse_error = parse_dom_probe_output(result.stdout or "")
     state = str(login.get("state") or "indeterminate")
     expected_exit = 0 if state == "logged_in" else 4

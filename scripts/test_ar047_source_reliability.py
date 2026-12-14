@@ -102,6 +102,37 @@ class AR047SourceReliabilityTests(unittest.TestCase):
         self.assertEqual(0, outcome["artifact_count"])
         self.assertEqual(0, outcome["substitute_count"])
 
+    def test_seen_and_duplicate_urls_do_not_consume_new_article_quota(self) -> None:
+        source = {"source_id": "qa", "account_name": Item.account_name, "discovery_url": "https://qa.invalid/"}
+        seen = {"urls": {Item.content_url: {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            def resolve(url, raw_dir):
+                item = Item()
+                item.content_url = url
+                item.raw_payload_path = str(raw_dir / "qa")
+                if url.endswith("x=4"):
+                    item.published_at = "2026-07-17T08:00:00"
+                return [item]
+
+            for ids, limit, expected in [
+                ([1, 2, 3], 1, [2]), ([1, 2, 2, 3], 2, [2, 3]), ([1], 1, []),
+                ([1, 4], 1, []), ([1, 4, 2], 1, [2]),
+            ]:
+                with self.subTest(ids=ids):
+                    page = "".join(
+                        f'<article class="article" data-account="{Item.account_name}">'
+                        f'<a class="article-title" href="https://mp.weixin.qq.com/s?x={i}">Exact article</a></article>'
+                        for i in ids
+                    )
+                    with mock.patch.object(wechat, "fetch_text", return_value=page), \
+                         mock.patch.object(wechat, "resolve_wechat", side_effect=resolve) as resolver:
+                        outcome, rows = wechat.collect_source(source, "run_20260725_080000", Path(tmp), seen, limit)
+                    self.assertTrue(outcome["ok"])
+                    self.assertEqual(outcome["status"], "success" if expected else "updated_no_new_items")
+                    self.assertEqual([row["内容链接"] for row in rows],
+                                     [f"https://mp.weixin.qq.com/s?x={i}" for i in expected])
+                    self.assertEqual(resolver.call_count, len(expected) + ids.count(4))
+
     def test_public_source_accepts_latest_article_within_seven_day_window(self) -> None:
         recent = Item()
         recent.published_at = "2026-07-19T08:00:00"

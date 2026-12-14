@@ -8,6 +8,7 @@ import html
 import json
 import re
 import sys
+import tempfile
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -16,6 +17,8 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+from daily_workflow import artifact_state_dir  # noqa: E402
+from jsonl_input import read_jsonl  # noqa: E402
 from url_content_resolver import resolve_wechat  # noqa: E402
 
 DEFAULT_CONFIG = ROOT / "config" / "wechat_public_fulltext_sources.json"
@@ -28,6 +31,34 @@ def read_json(path: Path, default: Any) -> Any:
     if not path.exists():
         return default
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def commit_seen(path: Path, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    seen = read_json(path, {"schema_version": 1, "urls": {}})
+    urls = seen.setdefault("urls", {})
+    before = len(urls)
+    for row in rows:
+        urls.setdefault(row["内容链接"], {
+            "source_id": row["source_id"],
+            "content_fingerprint": row["内容指纹"],
+            "first_run_id": row["first_run_id"],
+        })
+    if len(urls) != before:
+        seen["updated_at"] = datetime.now(timezone.utc).isoformat()
+        write_json(path, seen)
 
 
 def fetch_text(url: str) -> str:
@@ -91,6 +122,8 @@ def item_row(item: Any, run_id: str, source_id: str) -> dict[str, Any]:
         "失败原因": item.failure_reason,
         "内容指纹": item.content_fingerprint,
         "运行批次": run_id,
+        "first_run_id": run_id,
+        "首次发现批次": run_id,
         "候选时态": "today_new",
     }
 
@@ -145,11 +178,14 @@ def collect_source(
         return outcome("discovery_empty", ok=False), []
 
     business_date = run_business_date(run_id)
-    current_items: list[Any] = []
+    known = set(seen.get("urls", {}))
+    new_rows: list[dict[str, Any]] = []
     stale_count = 0
     for article in discovered:
         if urllib_host(article["url"]) != "mp.weixin.qq.com":
             return outcome("article_url_wrong_host", ok=False), []
+        if article["url"] in known:
+            continue
         try:
             resolved = resolve_wechat(article["url"], raw_dir)
         except Exception as exc:
@@ -173,14 +209,17 @@ def collect_source(
             return outcome("article_published_at_invalid", ok=False), []
         if item_date > business_date:
             return outcome("article_published_in_future", ok=False), []
+        if item.content_url in known:
+            continue
         if item_date < business_date - timedelta(days=7):
             stale_count += 1
             continue
-        current_items.append(item)
-        if len(current_items) >= max(1, limit):
+        known.add(item.content_url)
+        new_rows.append(item_row(item, run_id, source_id))
+        if len(new_rows) >= max(1, limit):
             break
 
-    if not current_items:
+    if stale_count == len(discovered):
         return outcome(
             "no_article_within_7d",
             ok=False,
@@ -189,16 +228,6 @@ def collect_source(
             run_business_date=business_date.isoformat(),
         ), []
 
-    new_rows: list[dict[str, Any]] = []
-    for item in current_items:
-        if item.content_url in seen.get("urls", {}):
-            continue
-        new_rows.append(item_row(item, run_id, source_id))
-        seen.setdefault("urls", {})[item.content_url] = {
-            "source_id": source_id,
-            "content_fingerprint": item.content_fingerprint,
-            "first_run_id": run_id,
-        }
     if not new_rows:
         return outcome(
             "updated_no_new_items",
@@ -217,8 +246,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--seen-ledger", default=str(DEFAULT_STATE))
+    parser.add_argument("--artifact-root", type=Path, default=ROOT / "output" / "runs")
+    parser.add_argument("--out-dir", type=Path)
+    parser.add_argument("--seen-ledger", type=Path)
+    parser.add_argument("--defer-seen", action="store_true", help="Let the pipeline acknowledge accepted rows.")
     parser.add_argument("--limit", type=int, default=1)
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
@@ -234,45 +265,47 @@ def main() -> int:
         print(json.dumps({"ok": True, "status": "planned", "sources": len(sources), "network_calls": 0}))
         return 0
 
-    out_dir = Path(args.out_dir)
+    root = args.artifact_root.resolve()
+    out_dir = args.out_dir or root / args.run_id / "sources" / "wechat"
+    seen_path = args.seen_ledger or artifact_state_dir(root) / DEFAULT_STATE.name
     existing_result = out_dir / "result.json"
     if existing_result.exists():
+        issues = []
         try:
             payload = json.loads(existing_result.read_text(encoding="utf-8"))
             manual = out_dir / "content_items_manual.jsonl"
             artifact = payload.get("manual_artifact") if isinstance(payload, dict) else None
-            raw = manual.read_bytes()
-            rows = [line for line in raw.decode("utf-8").splitlines() if line.strip()]
+            rows = read_jsonl(manual, issues)
             if (
-                payload.get("run_id") != args.run_id
+                issues or not isinstance(payload, dict) or payload.get("run_id") != args.run_id
                 or not isinstance(artifact, dict)
                 or str(artifact.get("path") or "") != str(manual.resolve())
-                or int(artifact.get("row_count") or -1) != len(rows)
-                or str(artifact.get("sha256") or "") != hashlib.sha256(raw).hexdigest()
+                or int(artifact.get("row_count", -1)) != len(rows)
+                or str(artifact.get("sha256") or "") != hashlib.sha256(manual.read_bytes()).hexdigest()
             ):
                 raise ValueError("wechat_run_checkpoint_identity_mismatch")
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
-            print(json.dumps({"ok": False, "status": "run_checkpoint_invalid", "reason": type(exc).__name__}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "status": "run_checkpoint_invalid", "reason": type(exc).__name__,
+                              "jsonl_issues": issues}, ensure_ascii=False))
             return 2
+        if not args.defer_seen:
+            commit_seen(seen_path, [row for row in rows if row.get("first_run_id") == args.run_id])
         print(json.dumps(payload, ensure_ascii=False))
         return 0 if payload.get("ok") is True else 4
 
     raw_dir = out_dir / "raw"
     outcomes: list[dict[str, Any]] = []
     rows: list[dict[str, Any]] = []
-    seen_path = Path(args.seen_ledger)
     seen = read_json(seen_path, {"schema_version": 1, "urls": {}})
     for source in sources:
         outcome, source_rows = collect_source(source, args.run_id, raw_dir, seen, args.limit)
         outcomes.append(outcome)
         rows.extend(source_rows)
+        seen.setdefault("urls", {}).update(dict.fromkeys(row["内容链接"] for row in source_rows))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     manual = out_dir / "content_items_manual.jsonl"
     manual.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
-    seen_path.parent.mkdir(parents=True, exist_ok=True)
-    seen["updated_at"] = datetime.now(timezone.utc).isoformat()
-    seen_path.write_text(json.dumps(seen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     payload = {
         "ok": all(row["ok"] for row in outcomes),
         "status": "completed" if all(row["status"] in {"success", "updated_no_new_items"} for row in outcomes) else "completed_with_failures",
@@ -287,7 +320,9 @@ def main() -> int:
         "provider": "public_discovery_exact_wechat_fulltext",
         "legacy_wewe_used": False,
     }
-    (out_dir / "result.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_json(existing_result, payload)
+    if not args.defer_seen:
+        commit_seen(seen_path, rows)
     print(json.dumps(payload, ensure_ascii=False))
     return 0 if payload["ok"] else 4
 

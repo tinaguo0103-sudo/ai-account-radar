@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +15,9 @@ import douyin_chrome_runtime as runtime
 
 
 class DouyinChromeRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(session, "cdp_version", return_value={}))
+
     @staticmethod
     def open_files(profile: Path) -> list[str]:
         profile = profile.resolve()
@@ -129,6 +134,30 @@ class DouyinChromeRuntimeTests(unittest.TestCase):
         )
         self.assertFalse(result.ok)
         self.assertIn("blocked", result.error)
+
+    @mock.patch.object(session, "verify_listener_identity")
+    def test_stalled_dom_child_is_reaped(self, identity_mock) -> None:
+        identity_mock.return_value = runtime.ProcessIdentity(
+            True, "profile_identity_verified", 9333, 42, "/tmp/p", "/tmp/p", 9333, "hash"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "child.pid"
+
+            def stalled(_command, **kwargs):
+                self.assertGreater(kwargs["timeout"], 0)
+                kwargs["timeout"] = 0.5
+                return subprocess.run([
+                    sys.executable, "-c",
+                    "import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)",
+                    str(pid_file),
+                ], **kwargs)
+
+            code, payload = session.preflight(9333, Path(tmp), runner=stalled)
+            self.assertEqual(code, 4)
+            self.assertEqual(payload["error"], "dom_probe_timeout")
+            self.assertEqual(payload["status"], "browser_readiness_inconclusive")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
 
     @mock.patch.object(session, "verify_listener_identity")
     def test_logged_in_probe_passes_without_secrets(self, identity_mock) -> None:

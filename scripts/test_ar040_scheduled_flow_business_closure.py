@@ -50,10 +50,12 @@ class AR040ScheduledFlowTests(unittest.TestCase):
             "抓取状态": "success",
             "内容指纹": "controlled-fingerprint",
         }
-        with mock.patch.object(content_sampler, "load_json", return_value={"sources": []}), \
-                mock.patch.object(content_sampler, "load_manual_items", return_value=[row]), \
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(content_sampler, "load_json", return_value={"sources": []}), \
                 mock.patch.object(content_sampler, "extract_article") as extract_article:
-            items, _logs = content_sampler.collect_items(False, Path("/tmp/owned.jsonl"))
+            manual = Path(tmp) / "owned.jsonl"
+            manual.write_text(json.dumps(row, ensure_ascii=False), encoding="utf-8")
+            items, _logs = content_sampler.collect_items(False, manual, source_db=Path(tmp) / "source.sqlite3")
         extract_article.assert_not_called()
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0].url, row["内容链接"])

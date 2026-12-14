@@ -366,62 +366,6 @@ STAGE1_FORBIDDEN_SOURCE_FIELDS = set(EXISTING_VISIBLE_FIELD_FIELDS) | NON_AUTHOR
     "real_tension",
 }
 
-CANDIDATE_CONTEXT_FIELDS = [
-    "我的选题标题",
-    "选题命题",
-    "我要做的实验",
-    "热点触发点",
-    "我的工作流痛点",
-    "可发布标题",
-    "内部切入角度",
-    "来源内容",
-    "来源类型",
-    "原始来源标题",
-    "来源链接",
-    "对应栏目",
-    "热点切入方式",
-    "业务场景",
-    "旧流程痛点",
-    "AI介入点",
-    "可展示结果",
-    "可沉淀资产",
-    "推荐理由",
-    "推荐动作",
-    "推荐分",
-    "内容可信度",
-    "是否有足够内容支撑",
-    "真实用户问题",
-    "为什么今天值得做",
-    "我能讲出的独特角度",
-    "我的账号为什么能讲",
-    "是否只是资讯搬运",
-    "不建议做的原因",
-    "人设匹配分",
-    "编辑判断分",
-    "标题质量分",
-    "AI味风险",
-    "今日建议级别",
-    "相关来源",
-    "事件锚点",
-    "业务变化判断",
-    "候选来源方式",
-    "内容指纹",
-    "来源权重类型",
-    "来源影响权重",
-    "来源构成",
-    "原始来源账号",
-    "AIHOT重大性说明",
-    "对标转译角度",
-    "Austin映射方向",
-    "Austin转译角度",
-    "Austin转译质量",
-    "Austin转译质量原因",
-    "主题簇",
-    "主题簇说明",
-    "市场验证依据",
-    "需要补的案例/工具/工作流",
-]
-
 VISIBLE_TEXT_REPLACEMENTS = {
     "用户当前正在": "我现在正在",
     "用户当前": "我现在",
@@ -852,10 +796,6 @@ def field_mapping_output_schema() -> dict[str, Any]:
         },
         "required": ["engine", "rows", "batch_notes"],
     }
-
-
-def codex_output_schema() -> dict[str, Any]:
-    return field_mapping_output_schema()
 
 
 def validate_stage1_payload(

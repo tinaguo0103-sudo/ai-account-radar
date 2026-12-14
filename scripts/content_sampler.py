@@ -28,6 +28,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 import topic_flow_rework as flow
+from daily_workflow import artifact_state_dir, source_failed
+from jsonl_input import read_jsonl
 from source_control import DEFAULT_DB as DEFAULT_SOURCE_DB, SourceControl
 
 
@@ -72,41 +74,7 @@ SOURCE_TYPE_ALIASES = {
     "competitor_video": "对标视频",
 }
 
-TOP10_COLUMN_LIMITS = {
-    "AI业务定调": (1, 2),
-    "真实工作流改造": (2, 3),
-    "汽车与内容营销": (2, 3),
-    "AI导演工作流": (2, 3),
-    "AI项目复盘": (0, 1),
-}
 MAX_SKILL_REVIEW_CANDIDATES = int(os.getenv("MAX_SKILL_REVIEW_CANDIDATES", "36"))
-CONTENT_INBOX_FIELDS = [
-    "标题",
-    "来源类型",
-    "来源名称",
-    "平台",
-    "链接",
-    "发布时间",
-    "采集时间",
-    "采集状态",
-    "失败原因",
-    "摘要/片段",
-    "作者/账号",
-    "内容指纹",
-    "正文/全文",
-    "正文长度",
-    "是否全文解析",
-    "原始payload路径",
-    "解析说明",
-    "运行日期",
-    "运行批次",
-    "是否本次新增",
-    "最近参与运行批次",
-    "最近采样日期",
-    "是否重复",
-    "处理状态",
-    "保留策略",
-]
 
 
 def normalize_column(column: str) -> str:
@@ -229,10 +197,6 @@ def fingerprint(*parts: str) -> str:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def today_slug() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
 
 
 def default_run_id() -> str:
@@ -663,11 +627,13 @@ def aihot_items(
             "substitute_count": 0,
         }
 
+    if not fetch:
+        return [], ["AIHOT: skipped"], outcome(False, "not_attempted", [], "collector_disabled")
     if source.get("source_control_identity_error"):
         reason = str(source["source_control_identity_error"])
+        if reason == "source_disabled":
+            return [], [f"{label}: skipped:{reason}"], outcome(False, "not_attempted", [], reason)
         return [], [f"{label}: blocked:{reason}"], outcome(False, "blocked", [], reason)
-    if not fetch:
-        return [], ["AIHOT: skipped"], outcome(False, "not_attempted", [])
     if not source.get("url"):
         return [], [f"{label}: skipped_missing_url"], outcome(False, "blocked", [], "source_url_missing")
     rows, status, detail = fetch_aihot_payload(source, source_db)
@@ -693,17 +659,11 @@ def aihot_items(
     return rows, logs, outcome(True, source_status, rows, reason or detail[:120])
 
 
-def load_manual_items(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    rows = []
-    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError as exc:
-            print(f"[warn] manual content line {line_no} skipped: {exc}", file=sys.stderr)
+def load_manual_items(path: Path, issues: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    problems = issues if issues is not None else []
+    rows = read_jsonl(path, problems)
+    if issues is None and problems:
+        print(json.dumps({"jsonl_issues": problems}, ensure_ascii=False), file=sys.stderr)
     return rows
 
 
@@ -714,6 +674,7 @@ def collect_items(
     source_db: Path | str = DEFAULT_SOURCE_DB,
     source_ids: set[str] | None = None,
     source_outcomes: list[dict[str, Any]] | None = None,
+    jsonl_issues: list[dict[str, Any]] | None = None,
 ) -> tuple[list[ContentItem], list[str]]:
     config = load_json(CONTENT_SOURCES)
     sources = config["sources"]
@@ -752,7 +713,7 @@ def collect_items(
                 outcome["config_revision"] = runtime_config.get("config_revision")
                 source_outcomes.append(outcome)
 
-    manual_rows = load_manual_items(manual_path)
+    manual_rows = load_manual_items(manual_path, jsonl_issues)
     for raw in manual_rows:
         source_type = normalize_source_type(raw.get("来源类型", raw.get("source_type", "手动补充")))
         url = raw.get("内容链接", raw.get("url", ""))
@@ -1000,10 +961,6 @@ def title_token(title: str, limit: int = 18) -> str:
     clean = re.sub(r"[#＃].*$", "", clean).strip()
     clean = re.sub(r"[：:丨|｜].*$", "", clean).strip()
     return clean[:limit] + ("..." if len(clean) > limit else "")
-
-
-def title_template_key(title: str) -> str:
-    return title_structure_template(title)
 
 
 def title_structure_template(title: str) -> str:
@@ -2335,8 +2292,8 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         writer.writerows(rows)
 
 
-def run_output_dir(run_id: str, write_feishu: bool, local_authority: bool = False) -> Path:
-    base = RUNS_DIR if write_feishu or local_authority else DRY_RUNS_DIR
+def run_output_dir(run_id: str, local_authority: bool = False) -> Path:
+    base = RUNS_DIR if local_authority else DRY_RUNS_DIR
     return base / run_id
 
 
@@ -2422,16 +2379,6 @@ def load_content_items_from_csv(path: Path) -> list[ContentItem]:
         return [content_item_from_row(row) for row in csv.DictReader(handle)]
 
 
-
-
-
-
-
-
-
-
-
-
 def is_full_text_item(item: ContentItem) -> str:
     raw_len = item.raw_text_length or len(item.body_snippet or "")
     if item.source_type in {"公众号文章", "公开网页", "RSS/Atom"} and raw_len > 500:
@@ -2453,54 +2400,6 @@ def parse_note(item: ContentItem) -> str:
     if item.source_type == "AIHOT热点":
         return hint + "AIHOT条目摘要进入内容拆解；建议发布前回原文核对。"
     return hint + "已进入内容拆解，按当前可获取文本分析。"
-
-
-def item_to_content_inbox_fields(item: ContentItem, run_id: str, is_new: bool, duplicate: bool = False) -> dict[str, str]:
-    status = "success" if item.fetch_status == "ok" else item.fetch_status
-    failed = status not in {"ok", "success"}
-    body = item.body_snippet or ""
-    raw_len = item.raw_text_length or len(body)
-    date = today_slug()
-    return {
-        "标题": item.title or item.url,
-        "来源类型": item.source_type,
-        "来源名称": item.account_name or item.platform,
-        "平台": item.platform,
-        "链接": item.url,
-        "发布时间": item.published_at,
-        "采集时间": now_iso(),
-        "采集状态": status,
-        "失败原因": item.failure_reason,
-        "摘要/片段": body[:1000],
-        "作者/账号": item.account_name,
-        "内容指纹": item.fingerprint,
-        "正文/全文": body[:20000],
-        "正文长度": str(raw_len),
-        "是否全文解析": is_full_text_item(item),
-        "原始payload路径": item.raw_payload_path or (
-            item.ocr_text if item.fetch_method in {
-                "wechat_public_html_js_content", "wechat_feed", "douyin_public_router_data",
-                "douyin_paraformer_transcript", "rss_atom_xml", "jina_reader",
-            } else ""
-        ),
-        "解析说明": parse_note(item),
-        "运行日期": date,
-        "运行批次": run_id if is_new else "",
-        "是否本次新增": "是" if is_new else "否",
-        "最近参与运行批次": run_id,
-        "最近采样日期": date,
-        "是否重复": "是" if duplicate else "否",
-        "处理状态": "重复" if duplicate else ("跳过" if failed else "待分析"),
-        "保留策略": "普通",
-    }
-
-
-
-
-
-
-
-
 
 
 def write_today10_markdown(path: Path, topics: list[dict[str, Any]], logs: list[str]) -> None:
@@ -2827,44 +2726,6 @@ def editorial_sort_key(topic: dict[str, Any]) -> tuple[int, int, int, int, int, 
     )
 
 
-def quality_band(topic: dict[str, Any]) -> str:
-    if topic.get("是否建议进入制作") == "是" and topic.get("AI味风险") != "高":
-        return "make"
-    if topic.get("是否建议进入制作") == "暂存观察":
-        return "watch"
-    return "no"
-
-
-def include_in_candidate_pool(row: dict[str, Any]) -> bool:
-    """Keep only candidates that are useful for human review.
-
-    This replaces the old "fill to 10" behavior. A candidate can enter the
-    daily pool if it is production-ready, or if it is a concrete low-risk watch
-    item worth keeping. High-AI-risk watch rows stay in debug output instead of
-    polluting the Feishu work view.
-    """
-    band = quality_band(row)
-    if band == "make":
-        return True
-    if band != "watch":
-        return False
-    editor_score = int(row.get("编辑判断分", 0) or 0)
-    title_score = int(row.get("标题质量分", 0) or 0)
-    ai_risk = row.get("AI味风险", "")
-    support = row.get("内容可信度", "")
-    if ai_risk == "高":
-        return False
-    if row.get("是否只是资讯搬运") == "是":
-        return False
-    if editor_score < 68:
-        return False
-    if title_score < 65 and row.get("来源类型") != "公众号文章":
-        return False
-    if support in {"不足"}:
-        return False
-    return True
-
-
 def include_in_skill_review_pool(row: dict[str, Any]) -> bool:
     """Keep a broad, review-worthy pool for the Skill.
 
@@ -2935,7 +2796,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-fetch-aihot", action="store_true")
     parser.add_argument("--manual", default=str(MANUAL_ITEMS))
-    parser.add_argument("--source-db", default=str(DEFAULT_SOURCE_DB), help="Source-control SQLite authority, including the AIHOT response cache.")
+    parser.add_argument("--source-db", type=Path, help="Source-control SQLite authority, including the AIHOT response cache.")
     parser.add_argument("--source-id", action="append", default=None, help="Collect only the named source ID; may be repeated for isolated collection checks.")
     parser.add_argument("--artifact-root", default="", help="Write this run's local artifacts beneath an explicit isolated root.")
     parser.add_argument("--local-authority-output", action="store_true", help="Write run-scoped local authority artifacts without Feishu.")
@@ -2944,19 +2805,19 @@ def main() -> int:
     args = parser.parse_args()
 
     run_id = args.run_id or default_run_id()
-    output_dir = (
-        Path(args.artifact_root).resolve() / run_id
-        if args.artifact_root
-        else run_output_dir(run_id, False, args.local_authority_output)
-    )
+    artifact_root = Path(args.artifact_root).resolve() if args.artifact_root else None
+    output_dir = artifact_root / run_id if artifact_root else run_output_dir(run_id, args.local_authority_output)
+    source_db = args.source_db or artifact_state_dir(artifact_root) / DEFAULT_SOURCE_DB.name
     output_dir.mkdir(parents=True, exist_ok=True)
     source_run_rows: list[dict[str, Any]] = []
+    jsonl_issues: list[dict[str, Any]] = []
     items, logs = collect_items(
         not args.no_fetch_aihot,
         Path(args.manual),
-        source_db=args.source_db,
+        source_db=source_db,
         source_ids=set(args.source_id) if args.source_id is not None else None,
         source_outcomes=source_run_rows,
+        jsonl_issues=jsonl_issues,
     )
     item_rows = [item_row(item) for item in items]
     breakdown_rows = [breakdown(item) for item in items]
@@ -2979,10 +2840,13 @@ def main() -> int:
     write_csv(output_dir / "today_10_topics.csv", today10)
     md_path = output_dir / f"today_10_topics_{datetime.now().strftime('%Y-%m-%d')}.md"
     write_today10_markdown(md_path, today10, logs)
+    has_failures = bool(jsonl_issues) or any(source_failed(row) for row in source_run_rows)
     run_log = {
         "generated_at": now_iso(),
         "run_id": run_id,
         "mode": "local" if args.local_authority_output else "dry-run",
+        "status": "completed_with_failures" if has_failures else "completed",
+        "jsonl_issues": jsonl_issues,
         "output_dir": str(output_dir),
         "items": len(items),
         "breakdowns": len(breakdown_rows),

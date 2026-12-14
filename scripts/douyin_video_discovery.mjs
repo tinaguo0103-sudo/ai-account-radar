@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Bounded discovery on the one existing fixed Douyin page. */
-import fs from "node:fs";
+import { writeAtomicJson } from "./atomic_json.mjs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,23 +27,6 @@ function parseArgs(argv) {
   }
   if (!out.output) throw new Error("discovery_output_missing");
   return out;
-}
-
-function writeAtomicJson(output, payload) {
-  const target = path.resolve(output);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const temporary = path.join(
-    path.dirname(target),
-    `.${path.basename(target)}.${process.pid}.${Date.now()}.tmp`,
-  );
-  const descriptor = fs.openSync(temporary, "wx");
-  try {
-    fs.writeFileSync(descriptor, `${JSON.stringify(payload, null, 2)}\n`);
-    fs.fsyncSync(descriptor);
-  } finally {
-    fs.closeSync(descriptor);
-  }
-  fs.renameSync(temporary, target);
 }
 
 function riskExpression() {
@@ -92,28 +75,19 @@ function firstUrl(value) {
   return String(value || "");
 }
 
-function deriveSearchQuery(candidates, fallback, currentUrl) {
-  const current = decodeURIComponent(new URL(currentUrl || "https://www.douyin.com/").pathname);
-  const tokens = [];
-  for (const item of candidates) {
-    const title = String(item.title || "");
-    for (const match of title.matchAll(/#([^#\s]{2,18})|\b(AI|AIGC|Agent|Prompt|GPT|Claude|Vibecoding)\b/gi)) {
-      const token = String(match[1] || match[2] || "").trim();
-      if (token && !tokens.includes(token)) tokens.push(token);
-    }
-  }
-  const candidatesQuery = tokens.slice(0, 3).join(" ");
-  const query = candidatesQuery || fallback || "AI 工具 人工智能";
-  if (current.includes(query)) return `${query} 教程`;
-  return query;
-}
-
 export const DEFAULT_QUERY_PORTFOLIO = [
   { role: "today_release", query: "AI 新模型 发布 更新" },
   { role: "real_test", query: "AI 实测 失败 对比" },
   { role: "workflow_change", query: "AI 工作流 任务 改变" },
   { role: "creator_business", query: "AI 创作者 业务 现场" },
 ];
+
+export function discoveryQueries(query) {
+  const configured = String(query || "").split("|").map((value) => value.trim()).filter(Boolean).slice(0, 4);
+  return configured.length
+    ? configured.map((query) => ({ role: "caller_supplied", query }))
+    : DEFAULT_QUERY_PORTFOLIO;
+}
 
 function numericFact(container, key) {
   if (!container || !Object.prototype.hasOwnProperty.call(container, key)) {
@@ -378,12 +352,7 @@ async function main() {
     );
     captured.push(...recommendationCards.map((card) => normalizeVisibleCard(card, "recommendation")));
     source = "dynamic_search";
-    const configuredQueries = String(options.query || "")
-      .split("|").map((value) => value.trim()).filter(Boolean).slice(0, 4);
-    const queryEntries = configuredQueries.length
-      ? configuredQueries.map((query) => ({ role: "caller_supplied", query }))
-      : DEFAULT_QUERY_PORTFOLIO;
-    for (const [index, entry] of queryEntries.entries()) {
+    for (const [index, entry] of discoveryQueries(options.query).entries()) {
       const { role, query } = entry;
       await risk(`dynamic_search_${index}_before_navigation`);
       await session.send("Page.navigate", {

@@ -11,7 +11,9 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from source_control import DEFAULT_DB, SourceControl, SourceControlError
+from collection_process import run_collection
+from daily_workflow import artifact_state_dir
+from source_control import DEFAULT_DB, RUN_RE, SourceControl, SourceControlError
 
 ROOT = Path(__file__).resolve().parents[1]
 CANONICAL_PROFILE_IDENTITY = "fixed_douyin_profile_9333"
@@ -27,14 +29,15 @@ class HttpGuardError(Exception):
 
 
 def run_preflight() -> dict:
-    result = subprocess.run(
-        ["python3", str(ROOT / "scripts" / "check_douyin_session.py"), "--port", "9333"],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=20,
-    )
+    try:
+        result = run_collection(
+            ["python3", str(ROOT / "scripts" / "check_douyin_session.py"), "--port", "9333"],
+            cwd=ROOT, timeout=35,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "status": "login_preflight_timeout", "login_state": "indeterminate"}
+    except OSError:
+        return {"ok": False, "status": "login_preflight_failed", "login_state": "indeterminate"}
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -58,27 +61,28 @@ def open_fixed_profile_foreground() -> dict:
         "profile_identity": CANONICAL_PROFILE_IDENTITY,
     }
 
-def start_exact_resume(run_id: str, database: Path) -> dict:
-    run_root = ROOT / "output" / "runs" / run_id / "sources" / "douyin"
-    if not run_root.is_dir():
+
+def start_exact_resume(run_id: str, database: Path, artifact_root: Path | None = None) -> dict:
+    if not RUN_RE.fullmatch(run_id):
+        raise SourceControlError("wrong_run")
+    run_root = (artifact_root or ROOT / "output" / "runs") / run_id / "sources" / "douyin"
+    if not (run_root / "source_plan_config.json").is_file():
         raise SourceControlError("douyin_resume_artifacts_missing")
-    log_path = run_root / "manual_resume.log"
-    handle = log_path.open("ab")
-    try:
+    command = [
+        "python3", str(ROOT / "scripts" / "resume_douyin_risk_run.py"),
+        "--run-id", run_id, "--source-db", str(database),
+    ]
+    if artifact_root is not None:
+        command.extend(["--artifact-root", str(artifact_root.resolve())])
+    with (run_root / "manual_resume.log").open("ab") as handle:
         process = subprocess.Popen(
-            [
-                "python3", str(ROOT / "scripts" / "resume_douyin_risk_run.py"),
-                "--run-id", run_id,
-                "--source-db", str(database),
-            ],
+            command,
             cwd=ROOT,
             stdin=subprocess.DEVNULL,
             stdout=handle,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    finally:
-        handle.close()
     return {
         "ok": True,
         "status": "resuming",
@@ -91,6 +95,7 @@ def start_exact_resume(run_id: str, database: Path) -> dict:
 class Handler(BaseHTTPRequestHandler):
     service: SourceControl
     instance_id: str
+    artifact_root: Path | None = None
     shared_secret: str = ""
     request_counts: dict[str, int] = {}
 
@@ -189,23 +194,34 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(409, value)
             elif route.path == "/v1/douyin-risk/confirm-verification":
                 run_id = str(payload.get("run_id") or "")
+                if not RUN_RE.fullmatch(run_id):
+                    raise SourceControlError("wrong_run")
                 current = self.service.get_douyin_risk_state(run_id)
+                if current["state"]["status"] != "waiting_manual_verification":
+                    raise SourceControlError("douyin_risk_not_waiting")
                 if current["state"]["profile_identity"] != CANONICAL_PROFILE_IDENTITY:
                     raise SourceControlError("douyin_profile_identity_mismatch")
                 preflight = run_preflight()
-                value = self.service.confirm_douyin_verification(
-                    run_id,
-                    CANONICAL_PROFILE_IDENTITY,
-                    "session_verified" if preflight.get("ok") and preflight.get("login_state") == "logged_in"
-                    else str(preflight.get("status") or "indeterminate"),
+                verified = (
+                    preflight.get("ok") is True and preflight.get("login_state") == "logged_in"
+                    and preflight.get("status") == "session_verified" and preflight.get("returncode", 0) == 0
                 )
+                try:
+                    value = self.service.confirm_douyin_verification(
+                        run_id, CANONICAL_PROFILE_IDENTITY, "session_verified" if verified else "indeterminate",
+                        start_resume=lambda: start_exact_resume(run_id, self.service.path, self.artifact_root),
+                    )
+                except OSError:
+                    return self.send_json(503, {"error": "douyin_resume_start_failed"})
+                if not value["claimed"] and value["state"]["status"] != "waiting_manual_verification":
+                    raise SourceControlError("douyin_risk_not_waiting")
                 value["preflight"] = {
-                    "ok": bool(preflight.get("ok")),
+                    "ok": verified,
                     "status": str(preflight.get("status") or ""),
                     "login_state": str(preflight.get("login_state") or "indeterminate"),
                 }
-                if value["state"]["status"] == "resume_ready":
-                    value["resume"] = start_exact_resume(run_id, self.service.path)
+                if preflight.get("error") == "dom_probe_timeout":
+                    value["preflight"]["error"] = "dom_probe_timeout"
             else:
                 return self.send_json(404, {"error": "not_found"})
             self.send_json(200, value)
@@ -222,7 +238,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--db", default=str(DEFAULT_DB))
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--artifact-root", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=4180)
     parser.add_argument("--instance-id", required=True)
@@ -230,7 +247,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.host not in {"127.0.0.1", "localhost"}:
         raise SystemExit("source_control_http_must_bind_loopback")
-    Handler.service = SourceControl(args.db)
+    Handler.artifact_root = args.artifact_root.resolve() if args.artifact_root else None
+    Handler.service = SourceControl(args.db or artifact_state_dir(Handler.artifact_root) / DEFAULT_DB.name)
     Handler.instance_id = args.instance_id
     Handler.shared_secret = str(args.secret or "").strip()
     Handler.request_counts = {}

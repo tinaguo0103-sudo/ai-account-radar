@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Resolve fresh public media URLs for an exact bounded selected-video list. */
 import fs from "node:fs";
-import path from "node:path";
+import { writeAtomicJson } from "./atomic_json.mjs";
 import {
   FixedPageSession,
   fixedDouyinTarget,
@@ -21,23 +21,6 @@ function parseArgs(argv) {
   }
   if (!out.input || !out.output) throw new Error("media_resolver_binding_missing");
   return out;
-}
-
-function writeAtomicJson(output, payload) {
-  const target = path.resolve(output);
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const temporary = path.join(
-    path.dirname(target),
-    `.${path.basename(target)}.${process.pid}.${Date.now()}.tmp`,
-  );
-  const descriptor = fs.openSync(temporary, "wx");
-  try {
-    fs.writeFileSync(descriptor, `${JSON.stringify(payload, null, 2)}\n`);
-    fs.fsyncSync(descriptor);
-  } finally {
-    fs.closeSync(descriptor);
-  }
-  fs.renameSync(temporary, target);
 }
 
 function riskExpression() {

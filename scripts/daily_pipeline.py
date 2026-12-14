@@ -14,15 +14,19 @@ import re
 import subprocess
 import sys
 import csv
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from local_env import load_local_env
+from collection_process import DOUYIN_TIMEOUT, STEP_TIMEOUT, install_termination_handler, run_collection
+from daily_workflow import artifact_state_dir, source_failed
 from full_account_collection_contract import rejection_payload, validate_account_limit_argv
-from source_control import DEFAULT_DB, SourceControl
+from jsonl_input import read_jsonl
+from source_control import SourceControl
 from source_assembly import SOURCE_REGISTRY, SourcePackageError, import_source_package
+from wechat_public_fulltext_source import commit_seen
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "output"
@@ -31,21 +35,29 @@ URL_RESOLVED = OUT / "url_content_items.jsonl"
 URL_RESOLVED_MANUAL = OUT / "url_content_items_manual.jsonl"
 DEFAULT_WECHAT_PUBLIC_CONFIG = ROOT / "config" / "wechat_public_fulltext_sources.json"
 DOUYIN_CDP_RESULT = OUT / "spikes" / "douyin_cdp_source_watch_probe" / "cdp_probe_results.json"
+PARTIAL_COLLECTION_EXIT = 4
 
 
-def douyin_run_artifact_paths(run_id: str) -> dict[str, Path]:
-    root = OUT / "runs" / run_id / "sources" / "douyin"
+def douyin_run_artifact_paths(run_id: str, artifact_root: Path | None = None) -> dict[str, Path]:
+    root = (artifact_root or OUT / "runs") / run_id / "sources" / "douyin"
     return {
         "dir": root,
         "result": root / "cdp_probe_results.json",
         "manual": root / "content_items_manual.jsonl",
     }
 
-def run_step(name: str, command: list[str], env: dict[str, str] | None = None) -> dict[str, Any]:
+def run_step(
+    name: str, command: list[str], env: dict[str, str] | None = None, *, timeout: float = STEP_TIMEOUT,
+) -> dict[str, Any]:
     print(f"\n== {name} ==")
     print(" ".join(command))
     started = datetime.now().isoformat(timespec="seconds")
-    result = subprocess.run(command, cwd=ROOT, env=env, text=True, capture_output=True)
+    try:
+        result = run_collection(command, cwd=ROOT, env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        result = subprocess.CompletedProcess(command, 124, "", f"collection_step_timeout:{timeout}s")
+    except OSError as exc:
+        result = subprocess.CompletedProcess(command, 1, "", f"collection_step_error:{exc}")
     if result.stdout:
         print(result.stdout)
     if result.stderr:
@@ -112,10 +124,14 @@ def write_run_log(
     mode: str,
     run_id: str = "",
     downstream_report: dict[str, Any] | None = None,
+    artifact_root: Path | None = None,
 ) -> Path:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    path = LOG_DIR / f"daily_pipeline_{datetime.now().strftime('%Y-%m-%d')}.json"
-    output_dir = pipeline_output_dir(run_id, False, mode == "local") if run_id else OUT
+    log_dir = LOG_DIR if artifact_root in (None, OUT / "runs") else artifact_root / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    path = log_dir / f"daily_pipeline_{datetime.now().strftime('%Y-%m-%d')}.json"
+    output_dir = artifact_root / run_id if artifact_root else (
+        pipeline_output_dir(run_id, False, mode == "local") if run_id else OUT
+    )
     payload = {
         "ok": all(step["returncode"] == 0 for step in steps),
         "mode": mode,
@@ -130,6 +146,8 @@ def write_run_log(
     }
     if downstream_report is not None:
         payload.update(downstream_report)
+        if downstream_report.get("full_collection_success") is False:
+            payload["ok"] = False
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
 
@@ -138,11 +156,18 @@ def pipeline_output_dir(run_id: str, write_feishu: bool, local_authority: bool =
     return OUT / ("runs" if write_feishu or local_authority else "dry_runs") / run_id
 
 
+def read_collection_csv(path: Path) -> list[dict[str, str]]:
+    # 微信全文可能超过 csv 默认的单字段上限。
+    previous = csv.field_size_limit(sys.maxsize)
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            return list(csv.DictReader(handle))
+    finally:
+        csv.field_size_limit(previous)
+
+
 def today10_count(path: Path) -> int:
-    if not path.exists() or not path.read_text(encoding="utf-8-sig").strip():
-        return 0
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        return len(list(csv.DictReader(handle)))
+    return len(read_collection_csv(path)) if path.is_file() else 0
 
 
 def new_run_id() -> str:
@@ -173,7 +198,7 @@ def stdout_json(step: dict[str, Any]) -> dict[str, Any]:
 
 def wechat_terminal_failure(payload: dict[str, Any]) -> tuple[str, str]:
     outcomes = list(payload.get("outcomes") or [])
-    terminal = outcomes[0] if outcomes else {}
+    terminal = next((row for row in outcomes if not row.get("ok")), {})
     state = str(terminal.get("status") or payload.get("status") or "provider_failed")
     reason = str(terminal.get("reason") or state or "wechat_public_fulltext_failed")
     return state, reason
@@ -299,6 +324,7 @@ def downstream_usability_report(
     probe_result_path: Path = DOUYIN_CDP_RESULT,
     wechat_read_outcome: dict[str, Any] | None = None,
     source_outcomes: list[dict[str, Any]] | None = None,
+    jsonl_issues: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     probe = read_json(probe_result_path)
     coverage = probe.get("coverage") if isinstance(probe.get("coverage"), dict) else {}
@@ -341,17 +367,34 @@ def downstream_usability_report(
     checks["no_unreconciled_external_failures"] = not hard_failures
     blocked_reasons = [name for name, ok in blocking_checks.items() if not ok]
     downstream_usable = not blocked_reasons
-    full_collection_success = not full_collection_failures
+    failed_sources = [row for row in source_outcomes or [] if source_failed(row)]
+    # 多账号渠道中，单个账号失败不等于整源失败。AIHOT 等来源只有采样器回执，没有单独步骤。
+    succeeded_sources = {
+        row.get("source") for row in source_outcomes or []
+        if row.get("status") in {"completed", "completed_empty"}
+    }
+    whole_source_failed = any(step.get("source_local_failure") for step in full_collection_failures) or any(
+        row.get("status") in {"failed", "blocked"} and row.get("source") not in succeeded_sources
+        for row in failed_sources
+    )
+    reported = {row["source"] for row in failed_sources if row.get("source")}
+    failure_count = len(failed_sources) + sum(
+        step.get("source") not in reported for step in full_collection_failures
+    )
+    full_collection_success = not (failure_count or jsonl_issues)
     return {
         "full_collection_success": full_collection_success,
+        "whole_source_failed": whole_source_failed,
         "collection_status": "completed" if full_collection_success else "completed_with_failures",
         "downstream_usable": downstream_usable,
         "downstream_usable_reason": "full_collection_success" if full_collection_success else (
-            "account_failures_isolated" if downstream_usable else "blocked"
+            "blocked" if not downstream_usable else
+            "source_failures_isolated" if whole_source_failed else "account_failures_isolated"
         ),
         "downstream_usable_checks": checks,
         "downstream_blocked_reasons": blocked_reasons,
-        "source_failure_count": len(full_collection_failures),
+        "source_failure_count": failure_count,
+        "jsonl_issues": jsonl_issues or [],
         "system_failure_count": len(hard_failures),
         "isolated_source_failures": [
             {
@@ -385,22 +428,21 @@ def row_key(row: dict[str, Any]) -> str:
     return str(row.get("内容指纹") or row.get("内容链接") or row.get("内容标题") or "")
 
 
-def combine_manual_jsonl(paths: list[Path], output: Path) -> Path:
+def combine_manual_jsonl(
+    paths: list[Path], output: Path, issues: list[dict[str, Any]] | None = None,
+) -> Path:
     rows: list[dict[str, Any]] = []
     positions: dict[str, int] = {}
+    diagnostics = issues if issues is not None else []
     for path in paths:
-        if not path.exists():
-            continue
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for row in read_jsonl(path, diagnostics):
             key = row_key(row)
             if key and key in positions:
                 current = rows[positions[key]]
+                if row.get("候选时态") == "today_new" and not current.get("候选时态"):
+                    for field in ("运行批次", "候选时态", "首次发现批次", "first_run_id"):
+                        if row.get(field):
+                            current[field] = row[field]
                 merged_sources = {
                     json.dumps(source, ensure_ascii=False, sort_keys=True): source
                     for source in [
@@ -418,6 +460,8 @@ def combine_manual_jsonl(paths: list[Path], output: Path) -> Path:
             if key:
                 positions[key] = len(rows)
             rows.append(row)
+    if issues is None and diagnostics:
+        print(json.dumps({"jsonl_issues": diagnostics}, ensure_ascii=False), file=sys.stderr)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + ("\n" if rows else ""), encoding="utf-8")
     return output
@@ -435,12 +479,11 @@ def current_douyin_artifact(result_path: Path, manual_path: Path, run_id: str) -
     lineage = result.get("item_lineage")
     if not isinstance(lineage, dict) or lineage.get("ok") is not True:
         return {"ok": False, "row_count": 0, "reason": "douyin_item_lineage_invalid"}
-    if not manual_path.is_file():
-        return {"ok": False, "row_count": 0, "reason": "douyin_manual_artifact_missing"}
-    try:
-        rows = [json.loads(line) for line in manual_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    except (OSError, json.JSONDecodeError, TypeError):
-        return {"ok": False, "row_count": 0, "reason": "douyin_manual_artifact_unreadable"}
+    issues = []
+    rows = read_jsonl(manual_path, issues)
+    if issues:
+        reason = "douyin_manual_artifact_missing" if issues[0]["reason"] == "missing_file" else "douyin_manual_artifact_unreadable"
+        return {"ok": False, "row_count": 0, "reason": reason, "jsonl_issues": issues}
     artifact = result.get("manual_artifact")
     if not isinstance(artifact, dict):
         return {"ok": False, "row_count": 0, "reason": "douyin_manual_artifact_identity_missing"}
@@ -539,7 +582,8 @@ def main() -> int:
     parser.add_argument("--douyin-cdp", default=os.getenv("DOUYIN_CDP_URL", "http://127.0.0.1:9333"), help="Chrome DevTools endpoint for explicit Douyin homepage probe.")
     parser.add_argument("--douyin-account-limit", type=int, default=0, help="Max Douyin accounts to probe; 0 means every eligible account.")
     parser.add_argument("--douyin-video-limit", type=int, default=3, help="Max videos per Douyin account.")
-    parser.add_argument("--source-db", default=str(DEFAULT_DB), help="Source-control SQLite authority.")
+    parser.add_argument("--artifact-root", type=Path, default=OUT / "runs")
+    parser.add_argument("--source-db", type=Path, help="Source-control SQLite authority.")
     parser.add_argument(
         "--defer-editorial",
         action="store_true",
@@ -547,17 +591,22 @@ def main() -> int:
     )
     args = parser.parse_args()
     args.douyin_account_limit = account_gate.value
+    artifact_root = args.artifact_root.resolve()
+    state_dir = artifact_state_dir(artifact_root)
+    args.source_db = (args.source_db or state_dir / "source_control.sqlite3").resolve()
 
     load_local_env()
 
     py = sys.executable
     steps: list[dict[str, Any]] = []
     manual_inputs: list[Path] = []
-    active_douyin_probe_result = DOUYIN_CDP_RESULT
+    jsonl_issues: list[dict[str, Any]] = []
     wechat_freshness: dict[str, Any] | None = None
     wechat_read_outcome: dict[str, Any] | None = None
     run_id = args.run_id or new_run_id()
-    douyin_artifacts = douyin_run_artifact_paths(run_id)
+    output_dir = artifact_root / run_id
+    douyin_artifacts = douyin_run_artifact_paths(run_id, artifact_root)
+    active_douyin_probe_result = douyin_artifacts["result"]
     runtime_source_config = douyin_artifacts["dir"] / "source_plan_config.json"
     runtime_source_config.parent.mkdir(parents=True, exist_ok=True)
     runtime_source_config_value = SourceControl(args.source_db).export_runtime_config()
@@ -581,7 +630,7 @@ def main() -> int:
             args.source_package or None,
             run_id=run_id,
             business_date=business_date,
-            run_root=OUT / "runs" / run_id,
+            run_root=output_dir,
             runtime_config=runtime_source_config_value,
         )
     except SourcePackageError as exc:
@@ -617,13 +666,14 @@ def main() -> int:
                            error="source_package_not_provided")
             for source_id, meta in sorted(SOURCE_REGISTRY.items())
         ]
-    run_started_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     step_env = os.environ.copy()
     step_env["RUN_ID"] = run_id
     step_env["AI_ACCOUNT_RADAR_RUN_ID"] = run_id
 
+    wechat_dir = output_dir / "sources" / "wechat"
+    wechat_manual = wechat_dir / "content_items_manual.jsonl"
+    wechat_seen = state_dir / "wechat_public_fulltext_seen.json"
     if args.fetch_wechat_public_fulltext:
-        wechat_dir = OUT / "runs" / run_id / "sources" / "wechat"
         provider_cmd = [
             py,
             str(ROOT / "scripts" / "wechat_public_fulltext_source.py"),
@@ -633,11 +683,21 @@ def main() -> int:
             run_id,
             "--out-dir",
             str(wechat_dir),
+            "--artifact-root", str(artifact_root),
+            "--seen-ledger", str(wechat_seen),
+            "--defer-seen",
             "--limit",
             str(args.wechat_article_limit),
         ]
         steps.append(run_step("discover exact public WeChat article and parse full text", provider_cmd, env=step_env))
-        wechat_read_outcome = stdout_json(steps[-1])
+        wechat_step = steps[-1]
+        wechat_read_outcome = stdout_json(wechat_step)
+        if not wechat_read_outcome and wechat_step["returncode"] in (0, 4):
+            # 多账号结果可能超过日志尾部保留长度。
+            saved = read_json(wechat_dir / "result.json")
+            if saved.get("run_id") == run_id:
+                wechat_read_outcome = saved
+        jsonl_issues.extend(wechat_read_outcome.get("jsonl_issues") or [])
         runtime_by_id = {
             str(row.get("id") or row.get("source_id") or ""): row
             for row in runtime_source_config_value.get("sources", []) if isinstance(row, dict)
@@ -667,22 +727,31 @@ def main() -> int:
             "source_rows": int(wechat_read_outcome.get("rows") or 0),
             "outcomes": list(wechat_read_outcome.get("outcomes") or []),
         }
-        if steps[-1]["returncode"] != 0:
+        usable_partial = (
+            wechat_step["returncode"] in (0, 4)
+            and wechat_freshness["state"] == "completed_with_failures"
+            and (wechat_freshness["source_rows"] > 0 or any(
+                row.get("status") == "updated_no_new_items" for row in wechat_freshness["outcomes"]
+            ))
+        )
+        if not usable_partial and (wechat_step["returncode"] != 0 or not wechat_freshness["ok"]):
             terminal_state, terminal_reason = wechat_terminal_failure(wechat_read_outcome)
             isolate_source_failure(
-                steps[-1],
+                wechat_step,
                 source="wechat",
                 state=terminal_state,
-                reason=terminal_reason,
+                reason=wechat_step.get("stderr") or terminal_reason,
             )
         else:
-            manual_inputs.append(wechat_dir / "content_items_manual.jsonl")
-            steps[-1]["source"] = "wechat"
-            steps[-1]["source_rows"] = int(wechat_read_outcome.get("rows") or 0)
-            steps[-1]["source_outcome"] = wechat_freshness["state"]
-            if wechat_freshness["state"] == "completed_with_failures":
-                steps[-1]["candidate_local_partial"] = True
-                steps[-1]["source_failure_reason"] = "one or more WeChat accounts failed with zero substitute rows"
+            manual_inputs.append(wechat_manual)
+            wechat_step["source"] = "wechat"
+            wechat_step["source_rows"] = wechat_freshness["source_rows"]
+            wechat_step["source_outcome"] = wechat_freshness["state"]
+            if usable_partial:
+                wechat_step["source_returncode"] = wechat_step["returncode"]
+                wechat_step["returncode"] = 0
+                wechat_step["candidate_local_partial"] = True
+                wechat_step["source_failure_reason"] = wechat_terminal_failure(wechat_read_outcome)[1]
         if not wechat_read_outcome.get("outcomes"):
             source_package_runs.append(source_run_row(
                 run_id, "wechat", "blocked", planned=1, failed=1,
@@ -716,6 +785,9 @@ def main() -> int:
                 args.douyin_cdp,
                 "--out-dir",
                 str(douyin_artifacts["dir"]),
+                "--artifact-root", str(artifact_root),
+                "--seen-ledger", str(state_dir / "douyin_seen_items.json"),
+                "--lifecycle-ledger", str(state_dir / "douyin_candidate_lifecycle.json"),
                 "--config",
                 str(runtime_source_config),
                 "--source-db",
@@ -725,20 +797,23 @@ def main() -> int:
                 "--video-limit",
                 str(args.douyin_video_limit),
             ]
-            douyin_step = run_step("fetch daily Douyin homepage title/caption samples through Chrome CDP", douyin_cmd, env=step_env)
+            douyin_step = run_step(
+                "fetch daily Douyin homepage title/caption samples through Chrome CDP",
+                douyin_cmd, env=step_env, timeout=DOUYIN_TIMEOUT,
+            )
             steps.append(douyin_step)
-            active_douyin_probe_result = douyin_artifacts["result"]
             douyin_artifact = current_douyin_artifact(
                 douyin_artifacts["result"], douyin_artifacts["manual"], run_id,
             )
-            if not attach_current_douyin_artifact(
+            jsonl_issues.extend(douyin_artifact.get("jsonl_issues") or [])
+            if douyin_step["returncode"] not in (0, 3) or not attach_current_douyin_artifact(
                 douyin_step, douyin_artifact, douyin_artifacts["manual"], manual_inputs,
             ):
                 isolate_source_failure(
                     douyin_step,
                     source="douyin",
                     state="collection_failed",
-                    reason=str(douyin_artifact.get("reason") or douyin_step.get("stderr") or "douyin_current_run_rows_missing"),
+                    reason=str(douyin_step.get("stderr") or douyin_artifact.get("reason") or "douyin_current_run_rows_missing"),
                 )
         source_package_runs.append(douyin_source_run(
             run_id, read_json(douyin_artifacts["result"]),
@@ -761,12 +836,14 @@ def main() -> int:
 
     manual_path = str(combine_manual_jsonl(
         manual_inputs,
-        OUT / "runs" / run_id / "sources" / "current_run_rows.jsonl",
+        output_dir / "sources" / "current_run_rows.jsonl",
+        jsonl_issues,
     ))
 
     sampler_cmd = [
         py, str(ROOT / "scripts" / "content_sampler.py"),
         "--manual", manual_path, "--run-id", run_id,
+        "--artifact-root", str(artifact_root),
         "--source-db", str(args.source_db),
     ]
     sampler_cmd.append("--local-authority-output")
@@ -774,12 +851,18 @@ def main() -> int:
         sampler_cmd.append("--no-fetch-aihot")
     steps.append(run_step("generate content breakdowns and 今日候选池", sampler_cmd, env=step_env))
     if steps[-1]["returncode"] != 0:
-        log_path = write_run_log(steps, "local", run_id)
+        log_path = write_run_log(steps, "local", run_id, {"jsonl_issues": jsonl_issues}, artifact_root)
         print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
         return steps[-1]["returncode"]
 
-    output_dir = pipeline_output_dir(run_id, False, True)
     sampler_log = read_json(output_dir / "content_sampler_log.json")
+    if not sampler_log:
+        steps[-1]["returncode"] = 1
+        steps[-1]["stderr"] = "content_sampler_log_missing_or_invalid"
+        log_path = write_run_log(steps, "local", run_id, {"jsonl_issues": jsonl_issues}, artifact_root)
+        print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False))
+        return 1
+    jsonl_issues.extend(sampler_log.get("jsonl_issues") or [])
     aihot_events = []
     for outcome in sampler_log.get("source_runs", []):
         if not isinstance(outcome, dict):
@@ -790,7 +873,9 @@ def main() -> int:
             continue
         attempted = bool(row.get("attempted"))
         status = str(row.get("status") or "failed")
-        if not attempted:
+        if status == "blocked" and not args.no_fetch_aihot:
+            site_status, succeeded, failed = "blocked", 0, 1
+        elif not attempted:
             site_status, succeeded, failed = "not_attempted", 0, 0
         elif status == "completed_empty":
             site_status, succeeded, failed = "completed_empty", 1, 0
@@ -798,8 +883,6 @@ def main() -> int:
             site_status, succeeded, failed = "completed", 1, 0
         elif status == "partial":
             site_status, succeeded, failed = "partial", 0, 1
-        elif status == "blocked":
-            site_status, succeeded, failed = "blocked", 0, 1
         else:
             site_status, succeeded, failed = "failed", 0, 1
         source_package_runs.append(source_run_row(
@@ -807,7 +890,9 @@ def main() -> int:
             planned=int(row.get("attempt_count") or (1 if attempted else 0)),
             succeeded=succeeded, failed=failed,
             item_count=int(row.get("item_count") or row.get("artifact_count") or 0),
-            error=str(row.get("failure_class") or row.get("error_summary") or (status if failed else "")),
+            error="collector_disabled" if args.no_fetch_aihot else str(
+                row.get("failure_class") or row.get("error_summary") or (status if failed else "")
+            ),
             completed_at=str(row.get("attempted_at") or ""),
             source_id=str(row.get("source_id") or ""),
         ))
@@ -822,24 +907,56 @@ def main() -> int:
             return 2
     today10_path = output_dir / "today_10_topics.csv"
     generated_count = today10_count(today10_path)
+    accepted_wechat = []
+    if wechat_manual in manual_inputs and wechat_freshness and wechat_freshness["source_rows"]:
+        # 只有本轮采样器实际接收的文章才进入跨批次去重表。
+        received = {row.get("内容链接") for row in read_collection_csv(output_dir / "content_items.csv")}
+        merged_urls = {
+            row.get("内容链接") for row in read_jsonl(Path(manual_path), jsonl_issues)
+            if row.get("候选时态") == "today_new" and row.get("运行批次") == run_id
+            and (row.get("first_run_id") or row.get("首次发现批次")) == run_id
+        }
+        receipt_issues = []
+        accepted_wechat = [
+            row for row in read_jsonl(wechat_manual, receipt_issues)
+            if row.get("内容链接") in received and row.get("内容链接") in merged_urls
+            and row.get("first_run_id") == row.get("运行批次") == run_id
+        ]
+        jsonl_issues.extend(issue for issue in receipt_issues if issue not in jsonl_issues)
+        if len(accepted_wechat) != wechat_freshness["source_rows"]:
+            wechat_step["candidate_local_partial"] = True
+            wechat_step["source_failure_reason"] = "wechat_rows_not_received"
     downstream_report = downstream_usability_report(
         steps, output_dir, generated_count, active_douyin_probe_result,
         wechat_read_outcome=wechat_read_outcome,
         source_outcomes=source_package_runs,
+        jsonl_issues=jsonl_issues,
     )
     downstream_report["source_package_input_sha256"] = str((source_package or {}).get("input_sha256") or "")
+    downstream_report["wechat_recallable_count"] = len(accepted_wechat)
+    # 采样已接收内容但旧初筛为空时，仍交给外层按本轮 JSONL 补召回。
+    defer_for_recall = bool(
+        args.defer_editorial and int(sampler_log.get("items") or 0) > 0
+        and downstream_report["downstream_blocked_reasons"] == ["today_candidates_nonempty"]
+    )
+    downstream_report["defer_for_recall"] = defer_for_recall
+    collection_exit = PARTIAL_COLLECTION_EXIT if downstream_report["whole_source_failed"] else 0
+    if downstream_report["downstream_usable"] or defer_for_recall:
+        commit_seen(wechat_seen, accepted_wechat)
     if generated_count == 0:
-        failures = collection_failure_steps(steps)
+        failures = not downstream_report["full_collection_success"]
         log_path = write_run_log(
             steps,
             "local",
             run_id,
             downstream_report=downstream_report,
+            artifact_root=artifact_root,
         )
         payload = {
             "ok": not failures,
             "status": "failed_or_partial" if failures else "completed_empty",
             "mode": "local",
+            "run_id": run_id,
             "today_10_topics": 0,
             "wrote_feishu": False,
             "log": str(log_path),
@@ -848,7 +965,7 @@ def main() -> int:
         }
         payload.update(downstream_report)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 1 if failures else 0
+        return 1 if failures and not defer_for_recall else collection_exit
 
     if args.defer_editorial:
         defer_step = {
@@ -865,21 +982,13 @@ def main() -> int:
         }
         steps.append(defer_step)
         source_failures = collection_failure_steps(steps)
-        collection_ok = not source_failures
-        downstream_report = downstream_usability_report(
-            steps,
-            output_dir,
-            generated_count,
-            active_douyin_probe_result,
-            wechat_read_outcome=wechat_read_outcome,
-            source_outcomes=source_package_runs,
-        )
-        downstream_report["source_package_input_sha256"] = str((source_package or {}).get("input_sha256") or "")
+        collection_ok = downstream_report["full_collection_success"]
         log_path = write_run_log(
             steps,
             "local",
             run_id,
             downstream_report=downstream_report,
+            artifact_root=artifact_root,
         )
         payload = {
             "ok": False,
@@ -896,7 +1005,7 @@ def main() -> int:
         }
         payload.update(downstream_report)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0 if downstream_report.get("downstream_usable") else deferred_exit_code(steps)
+        return collection_exit if downstream_report["downstream_usable"] else 1
 
     editorial_report_path = output_dir / "editorial_skill_report.json"
     editorial_cmd = [
@@ -911,7 +1020,7 @@ def main() -> int:
     ]
     steps.append(run_step("apply ai-account-editorial-director fields", editorial_cmd, env=step_env))
     if steps[-1]["returncode"] != 0:
-        log_path = write_run_log(steps, "local", run_id)
+        log_path = write_run_log(steps, "local", run_id, downstream_report, artifact_root)
         print(json.dumps({"ok": False, "log": str(log_path)}, ensure_ascii=False, indent=2))
         return steps[-1]["returncode"]
     ok = business_steps_ok(steps)
@@ -928,9 +1037,10 @@ def main() -> int:
         "local",
         run_id,
         downstream_report=final_report,
+        artifact_root=artifact_root,
     )
     payload = {
-        "ok": ok,
+        "ok": ok and downstream_report["full_collection_success"],
         "mode": "local",
         "run_id": run_id,
         "run_output_dir": str(output_dir),
@@ -940,8 +1050,9 @@ def main() -> int:
     }
     payload.update(final_report)
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0 if ok else 1
+    return collection_exit if ok else 1
 
 
 if __name__ == "__main__":
+    install_termination_handler()
     raise SystemExit(main())

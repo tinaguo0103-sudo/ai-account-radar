@@ -104,30 +104,40 @@ export function probeDocument(documentRef, windowRef) {
 }
 
 async function getJson(url) {
-  const response = await fetch(url);
+  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();
 }
 
 async function evaluate(wsUrl) {
   const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("websocket_timeout")), 5000);
-    ws.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
-    ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("websocket_error")); }, { once: true });
-  });
-  const expression = `(${probeDocument.toString()})(document, window)`;
-  const result = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("runtime_evaluate_timeout")), 5000);
-    ws.addEventListener("message", (event) => {
-      const payload = JSON.parse(event.data);
-      if (payload.id === 1) { clearTimeout(timer); resolve(payload); }
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("websocket_timeout")), 5000);
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", () => reject(new Error("websocket_error")), { once: true });
     });
-    ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true } }));
-  });
-  ws.close();
-  if (result.error) throw new Error(result.error.message || "runtime_evaluate_failed");
-  return result.result?.result?.value || {};
+    clearTimeout(timer);
+    const expression = `(${probeDocument.toString()})(document, window)`;
+    const result = await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("runtime_evaluate_timeout")), 5000);
+      ws.addEventListener("message", (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          if (payload.id === 1) resolve(payload);
+        } catch (error) {
+          reject(error);
+        }
+      });
+      ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true } }));
+    });
+    if (result.error) throw new Error(result.error.message || "runtime_evaluate_failed");
+    return result.result?.result?.value || {};
+  } finally {
+    clearTimeout(timer);
+    ws.close();
+  }
 }
 
 export async function inspectDouyinLogin(cdp) {

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from daily_workflow import artifact_state_dir
 from publish_website_projection import (
     ProjectionError,
     build_workflow_projection,
@@ -17,18 +18,18 @@ from publish_website_projection import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def config_path() -> Path:
+def config_path(artifact_root: Path | str | None = None) -> Path:
     value = os.environ.get("WEBSITE_PUBLISHER_CONFIG", "").strip()
     if not value:
-        return (REPO_ROOT / "output" / "state" / "website_publisher.json").resolve()
+        return (artifact_state_dir(artifact_root) / "website_publisher.json").resolve()
     candidate = Path(value).expanduser()
     if not candidate.is_absolute():
         candidate = REPO_ROOT / candidate
     return candidate.resolve()
 
 
-def load_config() -> dict[str, str]:
-    path = config_path()
+def load_config(artifact_root: Path | str | None = None) -> dict[str, str]:
+    path = config_path(artifact_root)
     if not path.is_file():
         raise ProjectionError("publisher_config_missing")
     value = json.loads(path.read_text(encoding="utf-8"))
@@ -46,7 +47,7 @@ def load_config() -> dict[str, str]:
 def publish_terminal(
     db_path: Path, run_id: str, *, artifact_root: Path | str | None = None,
 ) -> dict[str, Any]:
-    config = load_config()
+    config = load_config(artifact_root)
     payload = build_workflow_projection(
         db_path.resolve(), run_id, config["authority_identity"],
         artifact_root=artifact_root,

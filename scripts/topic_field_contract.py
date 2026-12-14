@@ -12,28 +12,6 @@ from dataclasses import dataclass
 from typing import Any
 
 
-SKILL_OWNED_MAIN_FIELDS = [
-    "选题标题",
-    "我的选题标题",
-    "选题命题",
-    "一句话Brief",
-    "我要做的实验",
-    "我的工作流痛点",
-    "旧流程痛点",
-    "AI介入点",
-    "验证方式",
-    "可沉淀资产",
-    "我的思考点",
-    "重点体现",
-    "对应方向",
-    "推荐动作",
-    "今日建议级别",
-    "title_permission",
-    "可发布标题",
-    "主编判断摘要",
-    "标题思路",
-]
-
 SOURCE_EVIDENCE_FIELDS = [
     "来源内容",
     "原始来源标题",

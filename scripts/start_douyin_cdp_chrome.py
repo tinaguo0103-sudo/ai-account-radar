@@ -94,7 +94,7 @@ def launch_chrome(port: int, profile: Path, url: str, mode: str) -> tuple[subpro
     log_path = ROOT / ".local_services" / f"douyin-chrome-{mode}-{port}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = chrome_app_launch_command(chrome_app_path(), port, profile, url, mode)
-    proc = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, check=False)
+    proc = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, check=False, timeout=10)
     log_path.write_text(
         "\n".join([
             f"command: {' '.join(cmd)}",
@@ -172,7 +172,7 @@ def main() -> int:
     launch_error = ""
     try:
         proc, log_path = launch_chrome(args.port, profile_path, args.url, args.mode)
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         launch_error = str(exc)
         proc = None
         log_path = ROOT / ".local_services" / f"douyin-chrome-{args.mode}-{args.port}.log"

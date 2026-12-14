@@ -617,7 +617,7 @@ class ProducerTest(unittest.TestCase):
                 "status": "completed", "temporary_media_remaining": 0,
             }
             with mock.patch.object(producer, "validate_runtime", return_value=runtime), \
-                 mock.patch.object(producer.subprocess, "run", side_effect=resolve), \
+                 mock.patch.object(producer, "run_collection", side_effect=resolve), \
                  mock.patch.object(producer, "process_one", return_value=completed):
                 result = producer.produce(args, discovered_candidates=candidates)
             self.assertEqual({row["aweme_id"] for row in result["packages"]}, {"1", "2"})
@@ -659,7 +659,7 @@ class ProducerTest(unittest.TestCase):
                 search_query="AI", output_root=str(root), artifact_root=str(root),
             )
             failed = mock.Mock(returncode=2, stdout='{"error":"verification_required"}', stderr="")
-            with mock.patch.object(producer.subprocess, "run", return_value=failed):
+            with mock.patch.object(producer, "run_collection", return_value=failed):
                 with self.assertRaisesRegex(producer.ProducerError, "verification_required"):
                     producer.load_discovery(args, "run_20260727_080000", root)
             artifact = root / "run_20260727_080000/video_producer/discovery.failure.json"
@@ -686,7 +686,7 @@ class ProducerTest(unittest.TestCase):
                 search_query="AI",
             )
             with mock.patch.object(
-                producer.subprocess, "run",
+                producer, "run_collection",
                 side_effect=AssertionError("exact replay must not use browser"),
             ):
                 rows = producer.load_discovery(args, run_id, root)

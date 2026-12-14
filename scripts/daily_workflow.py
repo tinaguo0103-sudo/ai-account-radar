@@ -13,6 +13,41 @@ STAGES = ("collection_enrichment", "editorial", "scripts")
 TERMINAL = {"completed", "completed_with_failures", "completed_empty"}
 RECOVERABLE_FAILURE = "failed_recoverable"
 WAITING = "waiting"
+FAILURE_STATES = {"failed", "blocked", "partial", "completed_with_failures", "failed_or_partial"}
+
+
+def artifact_state_dir(artifact_root: Path | str | None) -> Path:
+    output = Path(__file__).resolve().parents[1] / "output"
+    root = Path(artifact_root).resolve() if artifact_root else output / "runs"
+    return (output if root == output / "runs" else root) / "state"
+
+
+def source_failed(row: dict[str, Any]) -> bool:
+    if row.get("status") in FAILURE_STATES or int(row.get("failed_count") or 0) > 0:
+        return True
+    if row.get("status") != "not_attempted":
+        return False
+    reason = row.get("error_summary") or row.get("reason") or ""
+    return reason not in {"collector_disabled", "source_disabled", "source_package_not_provided"} and bool(
+        reason or row.get("planned_count")
+    )
+
+
+def collection_has_failures(collection: dict[str, Any]) -> bool:
+    return bool(
+        collection.get("item_failures")
+        or collection.get("jsonl_issues")
+        or collection.get("source_failure_count")
+        or collection.get("full_collection_success") is False
+        or collection.get("status") in FAILURE_STATES
+        or collection.get("collection_status") in FAILURE_STATES
+        or collection.get("configured_account_status") in FAILURE_STATES
+        or any(
+            source_failed(row)
+            for key in ("source_runs", "source_outcomes", "source_ledger")
+            for row in collection.get(key) or [] if isinstance(row, dict)
+        )
+    )
 
 
 def canonical(value: Any) -> str:
@@ -299,6 +334,8 @@ class DailyWorkflow:
     ) -> dict[str, Any]:
         if stage not in STAGES:
             raise ValueError("invalid_stage")
+        if stage == "collection_enrichment" and status in TERMINAL and collection_has_failures(payload):
+            status = "completed_with_failures"
         position = STAGES.index(stage)
         if position and not self.stage(run_id, STAGES[position - 1]):
             raise WorkflowConflict("prior_stage_not_committed")
@@ -384,6 +421,11 @@ class DailyWorkflow:
     def complete(self, run_id: str, status: str, publish_key: str) -> None:
         if status not in TERMINAL:
             raise ValueError("invalid_terminal_status")
+        collection = self.stage(run_id, "collection_enrichment")
+        if collection and (
+            collection["status"] == "completed_with_failures" or collection_has_failures(collection["payload"])
+        ):
+            status = "completed_with_failures"
         row = self.db.execute("SELECT * FROM daily_runs WHERE run_id=?", (run_id,)).fetchone()
         if row["status"] == status and row["publish_key"] == publish_key:
             return

@@ -185,8 +185,9 @@ class SourcePoolGovernanceTests(unittest.TestCase):
                 "内容标题": "must not enter",
                 "内容链接": "https://www.douyin.com/video/123",
             }, ensure_ascii=False) + "\n", encoding="utf-8")
-            with mock.patch.object(content_sampler, "CONTENT_SOURCES", config):
-                items, logs = content_sampler.collect_items(False, manual)
+            with mock.patch.object(content_sampler, "CONTENT_SOURCES", config), \
+                    mock.patch.object(content_sampler, "fetch_text", return_value=("", "ok")):
+                items, logs = content_sampler.collect_items(False, manual, source_db=root / "source.sqlite3")
         self.assertEqual(items, [])
         self.assertIn("琼玩车: skipped_quarantined_source", logs)
 

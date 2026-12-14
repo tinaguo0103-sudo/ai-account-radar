@@ -16,31 +16,31 @@ import { createHash } from "node:crypto";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_CONFIG = path.join(ROOT, "config/content_sources.yaml");
 const DEFAULT_OUT = path.join(ROOT, "output/spikes/douyin_cdp_source_watch_probe");
+const DEFAULT_RUNS = path.join(ROOT, "output/runs");
 const DEFAULT_CDP = "http://127.0.0.1:9333";
 const RESOLVER = path.join(ROOT, "scripts/url_content_resolver.py");
+const PREFLIGHT_TIMEOUT_MS = 45000;
 
 export function parseArgs(args = process.argv.slice(2)) {
   const options = {
     config: DEFAULT_CONFIG,
-    outDir: DEFAULT_OUT,
+    artifactRoot: DEFAULT_RUNS,
     cdp: DEFAULT_CDP,
     accountLimit: "0",
     videoLimit: 3,
     scanLimit: 10,
-    seenLedger: path.join(ROOT, "output/state/douyin_seen_items.json"),
-    lifecycleLedger: path.join(ROOT, "output/state/douyin_candidate_lifecycle.json"),
     waitMs: 7000,
     batchSize: 5,
     accountPacingMs: 10000,
     batchCooldownMs: 120000,
     tailRetryDelayMs: 600000,
-    sourceDb: path.join(ROOT, "output/state/source_control.sqlite3"),
     checkOnly: false,
     worksFactsProof: false,
   };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--config") options.config = args[++i];
+    else if (arg === "--artifact-root") options.artifactRoot = path.resolve(args[++i]);
     else if (arg === "--out-dir") options.outDir = args[++i];
     else if (arg === "--cdp") options.cdp = args[++i];
     else if (arg === "--account-limit") options.accountLimit = args[++i];
@@ -57,6 +57,11 @@ export function parseArgs(args = process.argv.slice(2)) {
     else if (arg === "--check-only") options.checkOnly = true;
     else if (arg === "--works-facts-proof") options.worksFactsProof = true;
   }
+  const state = options.artifactRoot === DEFAULT_RUNS
+    ? path.join(ROOT, "output/state") : path.join(options.artifactRoot, "state");
+  options.seenLedger ||= path.join(state, "douyin_seen_items.json");
+  options.lifecycleLedger ||= path.join(state, "douyin_candidate_lifecycle.json");
+  options.sourceDb ||= path.join(state, "source_control.sqlite3");
   return options;
 }
 
@@ -324,8 +329,12 @@ export async function probeSourcesWithTailRetry(client, sources, options, probe 
 
 export function runDouyinPreflight(root = ROOT, runner = spawnSync) {
   const result = runner("python3", [path.join(root, "scripts/check_douyin_session.py"), "--port", "9333"], {
-    cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: PREFLIGHT_TIMEOUT_MS,
   });
+  if (result.error?.code === "ETIMEDOUT") {
+    return { ok: false, status: "login_preflight_timeout", login_state: "indeterminate",
+      profile_identity: "fixed_douyin_profile_9333" };
+  }
   try {
     const payload = JSON.parse(String(result.stdout || "{}"));
     return {
@@ -349,7 +358,7 @@ export function launchFixedDouyinBrowser(root = ROOT, runner = spawnSync) {
     path.join(root, "scripts/start_douyin_cdp_chrome.py"),
     "--port", "9333",
     "--mode", "hidden",
-  ], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  ], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: PREFLIGHT_TIMEOUT_MS });
   try {
     const payload = JSON.parse(String(result.stdout || "{}"));
     return {
@@ -809,7 +818,7 @@ export function collectionStatusWithHealth(coverageOk, sharedRuntimeFailure, acc
 }
 
 async function getJson(url) {
-  const response = await fetch(url);
+  const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
   if (!response.ok) throw new Error(`HTTP ${response.status} ${url}`);
   return response.json();
 }
@@ -836,22 +845,31 @@ class CdpClient {
       }, { once: true });
     });
     this.ws.addEventListener("message", (event) => {
-      const payload = JSON.parse(event.data);
+      let payload;
+      try {
+        payload = JSON.parse(event.data);
+      } catch (error) {
+        this.rejectPending(error);
+        return;
+      }
       if (payload.id && this.pending.has(payload.id)) {
         const { resolve, reject } = this.pending.get(payload.id);
-        this.pending.delete(payload.id);
         if (payload.error) reject(new Error(payload.error.message || JSON.stringify(payload.error)));
         else resolve(payload.result);
       } else if (payload.method) {
         for (const listener of this.listeners.get(payload.method) || []) listener(payload.params || {});
       }
     });
-    this.ws.addEventListener("close", () => {
-      const error = new Error("cdp_page_websocket_closed");
+    this.ws.addEventListener("close", () => this.rejectPending());
+  }
+
+  rejectPending(error) {
+    if (!error) {
+      error = new Error("cdp_page_websocket_closed");
       error.code = "cdp_page_websocket_closed";
-      for (const pending of this.pending.values()) pending.reject(error);
-      this.pending.clear();
-    });
+    }
+    for (const pending of this.pending.values()) pending.reject(error);
+    this.pending.clear();
   }
 
   on(method, listener) {
@@ -862,19 +880,19 @@ class CdpClient {
 
   send(method, params = {}) {
     const id = ++this.seq;
-    this.ws.send(JSON.stringify({ id, method, params }));
+    let timer;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error(`CDP command timeout: ${method}`));
-        }
-      }, 20000);
+      timer = setTimeout(() => reject(new Error(`CDP command timeout: ${method}`)), 20000);
+      this.ws.send(JSON.stringify({ id, method, params }));
+    }).finally(() => {
+      clearTimeout(timer);
+      this.pending.delete(id);
     });
   }
 
   close() {
+    this.rejectPending();
     try {
       this.ws?.close();
     } catch {
@@ -1338,19 +1356,6 @@ export async function waitForNavigationAndWorksGrid(client, expectedUrl, options
   throw error;
 }
 
-function extractVideoLinksFromText(text, videoLimit) {
-  const links = [];
-  const ids = [];
-  for (const match of text.matchAll(/(?:\/video\/|modal_id=)(\d{10,})/g)) {
-    const id = match[1];
-    if (!ids.includes(id)) ids.push(id);
-  }
-  for (const id of ids.slice(0, videoLimit)) {
-    links.push(`https://www.douyin.com/video/${id}`);
-  }
-  return { ids: ids.slice(0, videoLimit), links };
-}
-
 export function videoIdFromUrl(value) {
   return (String(value || "").match(/(?:\/video\/|modal_id=)(\d{10,})/) || [])[1] || "";
 }
@@ -1393,7 +1398,7 @@ export function selectIncrementalWorks(cards, seenIds = [], { scanLimit = 10, vi
   return { selected, counters, status: selected.length ? "updated_with_new_items" : "updated_no_new_items" };
 }
 
-export function loadSeenVideoIds(ledgerPath, runsRoot = path.join(ROOT, "output/runs")) {
+export function loadSeenVideoIds(ledgerPath, runsRoot = DEFAULT_RUNS) {
   const ids = new Set();
   if (ledgerPath && fs.existsSync(ledgerPath)) {
     const payload = JSON.parse(fs.readFileSync(ledgerPath, "utf8"));
@@ -1916,16 +1921,13 @@ async function main() {
   const options = parseArgs();
   options.accountLimit = accountGate.value;
   options.scanLimit = Math.max(10, Number(options.scanLimit) || 10);
-  options.seenVideoIds = loadSeenVideoIds(options.seenLedger);
-  const lifecycle = loadCandidateLifecycle(options.lifecycleLedger);
-  for (const entry of Object.values(lifecycle.items)) {
-    if (entry?.video_id) options.seenVideoIds.add(String(entry.video_id));
-  }
   const runId = String(process.env.AI_ACCOUNT_RADAR_RUN_ID || process.env.RUN_ID || "").trim();
   if (!options.checkOnly && !/^run_\d{8}_\d{6}(?:_[A-Za-z0-9_-]+)?$/.test(runId)) {
     console.log(JSON.stringify({ ok: false, status: "run_identity_missing", collection_started: false, writes_feishu: false }));
     return 2;
   }
+  options.outDir ||= options.artifactRoot === DEFAULT_RUNS
+    ? DEFAULT_OUT : path.join(options.artifactRoot, options.checkOnly ? "check" : runId, "sources/douyin");
   fs.mkdirSync(options.outDir, { recursive: true });
 
   const configuredSources = selectedSources(loadSources(options.config));
@@ -1971,6 +1973,12 @@ async function main() {
     return 0;
   }
 
+  options.seenVideoIds = loadSeenVideoIds(options.seenLedger, options.artifactRoot);
+  const lifecycle = loadCandidateLifecycle(options.lifecycleLedger);
+  for (const entry of Object.values(lifecycle.items)) {
+    if (entry?.video_id) options.seenVideoIds.add(String(entry.video_id));
+  }
+
   let fixedTarget;
   let pageClient;
   const fixedSession = async () => {
@@ -1984,97 +1992,95 @@ async function main() {
     const session = await fixedSession();
     await session.send("Page.reload", { ignoreCache: false });
   };
-  const preflight = await runDouyinPreflightWithAutostart(
-    runDouyinPreflight,
-    launchFixedDouyinBrowser,
-    (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    1200,
-    reloadFixedSession,
-  );
-  if (!preflight.ok) {
-    const verificationRequired = explicitVerificationState(preflight);
-    const notificationStatus = verificationRequired ? notifyManualVerification() : "not_required";
-    const waitingRows = plan.valid_sources.map((source) => ({
-      source_id: String(source.id || source.source_id || ""),
-      account_name: source.account_name || source.name || "",
-      status: verificationRequired
-        ? "not_attempted_waiting_manual_verification"
-        : "not_attempted_browser_readiness_failure",
+  let version;
+  let rows;
+  let sharedRuntimeFailure;
+  try {
+    const preflight = await runDouyinPreflightWithAutostart(
+      runDouyinPreflight,
+      launchFixedDouyinBrowser,
+      (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      1200,
+      reloadFixedSession,
+    );
+    if (!preflight.ok) {
+      const verificationRequired = explicitVerificationState(preflight);
+      const notificationStatus = verificationRequired ? notifyManualVerification() : "not_required";
+      const waitingRows = plan.valid_sources.map((source) => ({
+        source_id: String(source.id || source.source_id || ""),
+        account_name: source.account_name || source.name || "",
+        status: verificationRequired
+          ? "not_attempted_waiting_manual_verification"
+          : "not_attempted_browser_readiness_failure",
+        video_ids: [],
+        video_links: [],
+      }));
+      if (verificationRequired) {
+        persistRiskCheckpoint(
+          options,
+          runId,
+          plan.valid_sources,
+          waitingRows,
+          preflight.login_state || preflight.status,
+          notificationStatus,
+        );
+      }
+      const failure = {
+        ok: false,
+        status: verificationRequired ? "waiting_manual_verification" : preflight.status,
+        reason: verificationRequired
+          ? (preflight.login_state || preflight.status)
+          : preflight.status,
+        preflight,
+        account_navigations: 0,
+        completed_accounts: 0,
+        remaining_accounts: plan.valid_sources.length,
+        notification_status: notificationStatus,
+        collection_started: false,
+        writes_feishu: false,
+      };
+      fs.writeFileSync(path.join(options.outDir, "cdp_probe_results.json"), JSON.stringify(failure, null, 2), "utf8");
+      console.log(JSON.stringify(failure, null, 2));
+      return verificationRequired ? 4 : 5;
+    }
+
+    try {
+      version = await getJson(`${options.cdp.replace(/\/$/, "")}/json/version`);
+      await fixedSession();
+    } catch (error) {
+      const failure = {
+        ok: false,
+        status: version ? "source_runtime_failed" : "cdp_unavailable",
+        cdp: options.cdp,
+        failure_reason: `无法连接 Chrome DevTools：${error.message}`,
+        next_step: "先运行 python3 scripts/start_douyin_cdp_chrome.py --port 9333 --foreground 登录，再运行 python3 scripts/check_douyin_session.py --port 9333；不得改用其他 profile 或端口。",
+      };
+      if (version) {
+        failure.source_runtime_failure = { status: error.code || "fixed_douyin_target_missing", reason: error.message };
+        failure.coverage = buildSourceRuntimeCoverage(configuredSources, [], failure.source_runtime_failure);
+      }
+      fs.writeFileSync(path.join(options.outDir, "cdp_probe_results.json"), JSON.stringify(failure, null, 2), "utf8");
+      console.log(JSON.stringify(failure, null, 2));
+      return 2;
+    }
+
+    const sources = plan.valid_sources;
+    const invalidRows = plan.invalid_accounts.map((account) => ({
+      account_name: account.account_name,
+      homepage_url: account.homepage_url,
+      status: "invalid_configuration",
+      failure_reason: account.failure_code,
+      failure_code: account.failure_code,
+      action_required: true,
+      action: account.action,
+      artifact_count: 0,
       video_ids: [],
       video_links: [],
+      extraction_diagnostics: {
+        failure_code: account.failure_code,
+        extraction_source: "pre_browser_source_plan",
+      },
     }));
-    if (verificationRequired) {
-      persistRiskCheckpoint(
-        options,
-        runId,
-        plan.valid_sources,
-        waitingRows,
-        preflight.login_state || preflight.status,
-        notificationStatus,
-      );
-    }
-    const failure = {
-      ok: false,
-      status: verificationRequired ? "waiting_manual_verification" : preflight.status,
-      reason: verificationRequired
-        ? (preflight.login_state || preflight.status)
-        : preflight.status,
-      preflight,
-      account_navigations: 0,
-      completed_accounts: 0,
-      remaining_accounts: plan.valid_sources.length,
-      notification_status: notificationStatus,
-      collection_started: false,
-      writes_feishu: false,
-    };
-    fs.writeFileSync(path.join(options.outDir, "cdp_probe_results.json"), JSON.stringify(failure, null, 2), "utf8");
-    console.log(JSON.stringify(failure, null, 2));
-    pageClient?.close();
-    return verificationRequired ? 4 : 5;
-  }
-
-  let version;
-  try {
-    version = await getJson(`${options.cdp.replace(/\/$/, "")}/json/version`);
-  } catch (error) {
-    const failure = {
-      ok: false,
-      status: "cdp_unavailable",
-      cdp: options.cdp,
-      failure_reason: `无法连接 Chrome DevTools：${error.message}`,
-      next_step: "先运行 python3 scripts/start_douyin_cdp_chrome.py --port 9333 --foreground 登录，再运行 python3 scripts/check_douyin_session.py --port 9333；不得改用其他 profile 或端口。",
-    };
-    fs.writeFileSync(path.join(options.outDir, "cdp_probe_results.json"), JSON.stringify(failure, null, 2), "utf8");
-    console.log(JSON.stringify(failure, null, 2));
-    pageClient?.close();
-    return 2;
-  }
-
-  const sources = plan.valid_sources;
-  const invalidRows = plan.invalid_accounts.map((account) => ({
-    account_name: account.account_name,
-    homepage_url: account.homepage_url,
-    status: "invalid_configuration",
-    failure_reason: account.failure_code,
-    failure_code: account.failure_code,
-    action_required: true,
-    action: account.action,
-    artifact_count: 0,
-    video_ids: [],
-    video_links: [],
-    extraction_diagnostics: {
-      failure_code: account.failure_code,
-      extraction_source: "pre_browser_source_plan",
-    },
-  }));
-  let sharedRuntimeFailure = null;
-  let rows = invalidRows;
-  try {
-    await fixedSession();
-  } catch (error) {
-    sharedRuntimeFailure = { status: error.code || "fixed_douyin_target_missing", reason: error.message };
-  }
-  try {
     const prior = spawnSync("python3", [
       path.join(ROOT, "scripts/source_control_cli.py"),
       "--db", options.sourceDb,
