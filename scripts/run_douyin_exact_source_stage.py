@@ -5,13 +5,36 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from process_lock import directory_lock, owner_alive, write_owner
+
 
 MAX_SOURCE_ATTEMPTS = 2
+OPEN_TIMEOUT_SECONDS = 120
+VALIDATE_TIMEOUT_SECONDS = 30
+LOCK_TTL_SECONDS = 300
+
+
+def retry_lock_active(path: Path) -> bool:
+    try:
+        modified = path.stat().st_mtime
+    except FileNotFoundError:
+        return False
+    try:
+        owner = json.loads(path.read_text(encoding="utf-8"))
+        if not owner_alive(int(owner["pid"]), owner.get("host", socket.gethostname())):
+            return False
+        modified = float(owner["created_at"])
+    except (KeyError, ValueError, TypeError):
+        # 兼容没有元数据的旧空锁，等待过期后接管。
+        pass
+    return time.time() - modified < LOCK_TTL_SECONDS
 
 
 def should_attempt(record: dict, validated: dict | None) -> bool:
@@ -64,35 +87,41 @@ def main() -> int:
         if attempted >= args.max_attempts_per_run:
             continue
         lock_path = candidate_dir / ".source_open_retry.lock"
-        try:
-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            results.append({"candidate_id": candidate["candidate_id"], "locked": True})
-            continue
-        os.close(lock_fd)
-        reserve_attempt(out_dir / "editorial_state_machine.json", candidate["candidate_id"])
-        attempted += 1
-        capture_dir = candidate_dir / "cdp_capture"
-        command = [
-            "node", str(root / "scripts" / "douyin_cdp_exact_video_open.mjs"),
-            "--cdp", args.cdp, "--url", candidate["exact_url"],
-            "--expected-title", candidate["csv_title"], "--out-dir", str(capture_dir),
-            "--wait-ms", str(args.wait_ms),
-        ]
-        try:
-            completed = subprocess.run(command, text=True, capture_output=True)
-            source_path = capture_dir / "source_open.json"
-            if source_path.exists():
-                (candidate_dir / "output.pending.json").write_bytes(source_path.read_bytes())
-                validate = subprocess.run([
-                    sys.executable, str(root / "scripts" / "topic_editorial_state_machine.py"),
-                    "validate-source-open", "--out-dir", str(out_dir), "--candidate-id", candidate["candidate_id"],
-                ], text=True, capture_output=True)
-                results.append({"candidate_id": candidate["candidate_id"], "open_rc": completed.returncode, "validate_rc": validate.returncode})
-            else:
-                results.append({"candidate_id": candidate["candidate_id"], "open_rc": completed.returncode, "validate_rc": None})
-        finally:
-            lock_path.unlink(missing_ok=True)
+        result = {"candidate_id": candidate["candidate_id"], "open_rc": None, "validate_rc": None}
+        results.append(result)
+        with directory_lock(candidate_dir, blocking=False) as acquired:
+            if not acquired or retry_lock_active(lock_path):
+                result["locked"] = True
+                continue
+            write_owner(lock_path, {
+                "pid": os.getpid(), "host": socket.gethostname(), "created_at": time.time(),
+            })
+            try:
+                reserve_attempt(out_dir / "editorial_state_machine.json", candidate["candidate_id"])
+                attempted += 1
+                capture_dir = candidate_dir / "cdp_capture"
+                command = [
+                    "node", str(root / "scripts" / "douyin_cdp_exact_video_open.mjs"),
+                    "--cdp", args.cdp, "--url", candidate["exact_url"],
+                    "--expected-title", candidate["csv_title"], "--out-dir", str(capture_dir),
+                    "--wait-ms", str(args.wait_ms),
+                ]
+                completed = subprocess.run(
+                    command, text=True, capture_output=True, timeout=OPEN_TIMEOUT_SECONDS,
+                )
+                result["open_rc"] = completed.returncode
+                source_path = capture_dir / "source_open.json"
+                if source_path.exists():
+                    (candidate_dir / "output.pending.json").write_bytes(source_path.read_bytes())
+                    validate = subprocess.run([
+                        sys.executable, str(root / "scripts" / "topic_editorial_state_machine.py"),
+                        "validate-source-open", "--out-dir", str(out_dir), "--candidate-id", candidate["candidate_id"],
+                    ], text=True, capture_output=True, timeout=VALIDATE_TIMEOUT_SECONDS)
+                    result["validate_rc"] = validate.returncode
+            except subprocess.TimeoutExpired:
+                result["timeout_stage"] = "open" if result["open_rc"] is None else "validate"
+            finally:
+                lock_path.unlink(missing_ok=True)
     print(json.dumps({"results": results}, ensure_ascii=False, indent=2))
     return 0 if results and all(item["validate_rc"] == 0 for item in results) else 1
 

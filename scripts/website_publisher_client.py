@@ -13,6 +13,7 @@ from publish_website_projection import (
     build_workflow_projection,
     request_json,
 )
+from website_transport import validate_endpoint
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -36,8 +37,10 @@ def load_config(artifact_root: Path | str | None = None) -> dict[str, str]:
     required = ("website_url", "authority_identity", "app_bearer")
     if any(not str(value.get(key) or "").strip() for key in required):
         raise ProjectionError("publisher_config_incomplete")
+    website_url = str(value["website_url"]).strip()
+    validate_endpoint(website_url, ProjectionError)
     return {
-        "website_url": str(value["website_url"]).strip(),
+        "website_url": website_url,
         "authority_identity": str(value["authority_identity"]).strip(),
         "app_bearer": str(value["app_bearer"]).strip(),
         "sites_bearer": str(value.get("sites_bearer") or "").strip(),

@@ -7,9 +7,9 @@ import json
 import os
 import time
 import urllib.error
-import urllib.request
 from typing import Any
-from urllib.parse import urlparse
+
+from website_transport import open_request, validate_endpoint
 
 
 class BridgeError(RuntimeError):
@@ -25,11 +25,7 @@ def required_env(name: str) -> str:
 
 def endpoint(name: str, *, loopback: bool) -> str:
     value = required_env(name).rstrip("/")
-    parsed = urlparse(value)
-    if parsed.scheme not in ({"http"} if loopback else {"http", "https"}):
-        raise BridgeError(f"{name.lower()}_invalid")
-    if loopback and parsed.hostname not in {"127.0.0.1", "localhost"}:
-        raise BridgeError("source_control_endpoint_not_loopback")
+    validate_endpoint(value, BridgeError, local_only=loopback)
     return value
 
 
@@ -48,9 +44,10 @@ def request_json(
     if sites_bypass_bearer:
         headers["OAI-Sites-Authorization"] = f"Bearer {sites_bypass_bearer}"
     body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
-    request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_request(
+            url, error=BridgeError, timeout=timeout, data=body, headers=headers, method=method,
+        ) as response:
             value = json.loads(response.read())
     except urllib.error.HTTPError as error:
         try:
@@ -94,7 +91,6 @@ def reconcile_domain_result(source_url: str, command_id: str) -> dict[str, Any] 
 def reconcile_bridge_receipt(
     bridge_url: str,
     command_id: str,
-    status: str,
     sites_bypass_bearer: str,
 ) -> dict[str, Any] | None:
     try:
@@ -110,8 +106,6 @@ def reconcile_bridge_receipt(
     receipt = readback.get("receipt")
     if not isinstance(receipt, dict):
         return None
-    if receipt.get("status") != status:
-        raise BridgeError("bridge_receipt_readback_mismatch")
     return readback
 
 
@@ -142,7 +136,9 @@ def run_once() -> dict[str, Any]:
         raise BridgeError("bridge_claim_invalid")
 
     command_id = str(command.get("command_id") or "")
-    expected_revision = int(command.get("expected_revision"))
+    expected_revision = command.get("expected_revision")
+    if type(expected_revision) is not int:
+        raise BridgeError("bridge_claim_invalid")
     rollback_revision = command.get("rollback_revision")
     if rollback_revision is None:
         domain_path = "/v1/commands"
@@ -171,7 +167,6 @@ def run_once() -> dict[str, Any]:
             if result is None:
                 if str(error) == "bridge_transport_unavailable":
                     raise BridgeError("source_command_status_unknown") from None
-                snapshot = request_json("GET", f"{source_url}/v1/sources")
                 result = {
                     "status": "failed",
                     "applied_revision": None,
@@ -183,15 +178,24 @@ def run_once() -> dict[str, Any]:
     status = str(result.get("status") or "")
     if status not in {"applied", "conflict", "failed"}:
         raise BridgeError("source_command_result_invalid")
+    # 恢复已执行命令时，回执保留当时的版本，投影同步当前快照。
+    applied_revision = result.get("applied_revision")
+    projection_revision = snapshot.get("revision")
+    if status == "applied" and (
+        type(applied_revision) is not int or applied_revision < 1 or applied_revision != expected_revision + 1
+        or type(projection_revision) is not int or applied_revision > projection_revision
+    ):
+        raise BridgeError("bridge_projection_revision_mismatch")
     completion = {
         "command_id": command_id,
         "claim_token": str(command.get("claim_token") or ""),
         "status": status,
-        "applied_revision": result.get("applied_revision"),
+        "applied_revision": applied_revision,
         "result_sha256": result.get("result_sha256"),
         "error_code": result.get("error_code"),
         "projection": snapshot,
     }
+    receipt_reconciled = False
     try:
         readback = request_json(
             "POST",
@@ -204,26 +208,18 @@ def run_once() -> dict[str, Any]:
         readback = reconcile_bridge_receipt(
             bridge_url,
             command_id,
-            status,
             sites_bypass_bearer,
         )
         if readback is None:
             raise BridgeError("bridge_receipt_status_unknown") from None
-        receipt = readback.get("receipt")
-        return {
-            "ok": True,
-            "status": status,
-            "command_id": command_id,
-            "claimed": 1,
-            "domain_actions": 0 if reconciled else 1,
-            "domain_reconciled": reconciled,
-            "receipt_writes": 0,
-            "receipt_reconciled": True,
-            "projection_revision": snapshot.get("revision"),
-        }
+        receipt_reconciled = True
 
     receipt = readback.get("receipt")
-    if not isinstance(receipt, dict) or receipt.get("status") != status:
+    if (
+        not isinstance(receipt, dict) or receipt.get("status") != status
+        or (status == "applied" and type(receipt.get("applied_revision")) is not int)
+        or receipt.get("applied_revision") != applied_revision
+    ):
         raise BridgeError("bridge_receipt_readback_mismatch")
     return {
         "ok": True,
@@ -232,8 +228,10 @@ def run_once() -> dict[str, Any]:
         "claimed": 1,
         "domain_actions": 0 if reconciled else 1,
         "domain_reconciled": reconciled,
-        "receipt_writes": 1,
-        "projection_revision": snapshot.get("revision"),
+        "receipt_writes": 0 if receipt_reconciled else 1,
+        "receipt_reconciled": receipt_reconciled,
+        "applied_revision": applied_revision,
+        "projection_revision": projection_revision,
     }
 
 

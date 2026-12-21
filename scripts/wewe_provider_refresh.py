@@ -13,6 +13,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from process_lock import directory_lock, owner_alive, write_owner
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVIDER_URL = "http://127.0.0.1:4000"
@@ -59,18 +61,6 @@ def read_snapshot(database: Path) -> dict[str, Any]:
     return {"active_account_count": accounts, "feeds": feeds}
 
 
-def owner_alive(pid: int, host: str) -> bool:
-    if host != socket.gethostname() or pid <= 0:
-        return True
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
 def project_lock(path: Path, project_root: Path | None = None) -> Path:
     root = (project_root or ROOT).resolve()
     resolved = path.expanduser().resolve()
@@ -87,35 +77,31 @@ def acquire_lock(path: Path, now_ms: int) -> dict[str, Any]:
         "pid": os.getpid(), "host": socket.gethostname(),
         "created_at_ms": now_ms, "expires_at_ms": now_ms + LOCK_TTL_MS,
     }
-    while True:
+    with directory_lock(path.parent):
         try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            try:
-                existing = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, TypeError):
-                raise RefreshError("refresh_lock_malformed")
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        except (OSError, json.JSONDecodeError, TypeError) as exc:
+            raise RefreshError("refresh_lock_malformed") from exc
+        else:
             if int(existing.get("expires_at_ms") or 0) >= now_ms or owner_alive(
                 int(existing.get("pid") or 0), str(existing.get("host") or "")
             ):
                 raise RefreshError("refresh_in_progress")
-            path.unlink()
-            continue
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(owner, handle, sort_keys=True)
-            handle.flush()
-            os.fsync(handle.fileno())
+        write_owner(path, owner)
         return owner
 
 
 def release_lock(path: Path, owner: dict[str, Any]) -> None:
-    try:
-        current = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RefreshError("refresh_lock_release_failed") from exc
-    if current != owner:
-        raise RefreshError("refresh_lock_owner_mismatch")
-    path.unlink()
+    with directory_lock(path.parent):
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RefreshError("refresh_lock_release_failed") from exc
+        if current != owner:
+            raise RefreshError("refresh_lock_owner_mismatch")
+        path.unlink()
 
 
 def configured_provider_url() -> str:

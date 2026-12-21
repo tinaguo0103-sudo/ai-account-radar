@@ -7,12 +7,13 @@ import json
 import os
 import sqlite3
 import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from daily_workflow import WorkflowConflict
 from spoken_script_runtime import read_article_artifact
+from website_transport import open_request
+
 
 class ProjectionError(RuntimeError):
     pass
@@ -467,9 +468,10 @@ def request_json(
     if resolved_sites_bearer:
         headers["OAI-Sites-Authorization"] = f"Bearer {resolved_sites_bearer}"
     body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
-    request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with open_request(
+            url, error=ProjectionError, timeout=30, data=body, headers=headers, method=method,
+        ) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
         try:

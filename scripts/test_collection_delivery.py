@@ -341,7 +341,7 @@ class CollectionDeliveryTests(unittest.TestCase):
     def test_large_csv_and_publisher_config_use_explicit_artifact_root(self):
         self.state.mkdir()
         config = self.state / "website_publisher.json"
-        config.write_text(json.dumps({"website_url": "offline", "authority_identity": "qa", "app_bearer": "qa"}))
+        config.write_text(json.dumps({"website_url": "https://qa.invalid", "authority_identity": "qa", "app_bearer": "qa"}))
         with mock.patch.dict(os.environ, {"WEBSITE_PUBLISHER_CONFIG": ""}):
             self.assertEqual(publisher.load_config(self.root)["authority_identity"], "qa")
         with mock.patch.dict(os.environ, {"WEBSITE_PUBLISHER_CONFIG": str(config)}):
