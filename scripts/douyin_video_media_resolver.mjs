@@ -2,6 +2,7 @@
 /** Resolve fresh public media URLs for an exact bounded selected-video list. */
 import fs from "node:fs";
 import { writeAtomicJson } from "./atomic_json.mjs";
+import { pageRiskExpression } from "./douyin_page_risk.mjs";
 import {
   FixedPageSession,
   fixedDouyinTarget,
@@ -21,29 +22,6 @@ function parseArgs(argv) {
   }
   if (!out.input || !out.output) throw new Error("media_resolver_binding_missing");
   return out;
-}
-
-function riskExpression() {
-  return `(() => {
-    const visible = (element) => {
-      const rect = element.getBoundingClientRect();
-      const style = getComputedStyle(element);
-      return rect.width > 2 && rect.height > 2 && style.visibility !== 'hidden'
-        && style.display !== 'none';
-    };
-    const frames = [...document.querySelectorAll('iframe')].filter((frame) =>
-      /rc-verifycenter|rmc-nocaptcha|captcha|verify/i.test(frame.src || '') && visible(frame));
-    const body = document.body?.innerText || '';
-    const verificationText = /(验证码|滑块验证|安全验证|短信验证)/.test(body);
-    const loginButton = [...document.querySelectorAll('button,a')].some((element) =>
-      visible(element) && /^(登录|立即登录)$/.test((element.textContent || '').trim()));
-    return JSON.stringify({
-      clear: frames.length === 0 && !verificationText && !loginButton,
-      frame_count: frames.length,
-      verification_text: verificationText,
-      login_button: loginButton,
-    });
-  })()`;
 }
 
 function decode(result, error) {
@@ -123,7 +101,7 @@ async function main() {
   const risk = async (stage) => {
     const state = decode(
       await session.send("Runtime.evaluate", {
-        expression: riskExpression(), returnByValue: true,
+        expression: pageRiskExpression(), returnByValue: true,
       }),
       `media_risk_indeterminate:${stage}`,
     );

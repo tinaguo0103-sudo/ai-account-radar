@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -404,52 +403,6 @@ def short_sentence(value: Any, limit: int = 120) -> str:
     return text if len(text) <= limit else text[:limit].rstrip() + "..."
 
 
-def source_title_values(row: dict[str, str]) -> list[str]:
-    values: list[str] = []
-    for field in ["原始来源标题", "来源内容", "来源标题"]:
-        value = (row.get(field, "") or "").strip()
-        if value:
-            values.append(value)
-    return values
-
-
-def clean_source_text(value: Any) -> str:
-    text = str(value or "")
-    text = text.replace("\u200b", " ").replace("\ufeff", " ")
-    text = re.sub(r"https?://\S+", "", text)
-    text = re.sub(r"\s*#[^\s#]+", "", text)
-    return re.sub(r"\s+", " ", text).strip(" ，,。；;：:|-")
-
-
-def extract_original_title(value: Any) -> str:
-    text = clean_source_text(value)
-    if not text:
-        return ""
-    first_sentence = re.split(r"[。！？!?]\s*", text, maxsplit=1)[0].strip()
-    if 8 <= len(first_sentence) <= 56:
-        return first_sentence
-    first_chunk = first_sentence.split(" ", 1)[0].strip()
-    if 8 <= len(first_chunk) <= 42:
-        return first_chunk
-    source = first_sentence or text
-    return source[:56].rstrip(" ，,。；;：:") + ("..." if len(source) > 56 else "")
-
-
-def original_title_hook_from(row: dict[str, str]) -> str:
-    title = extract_original_title(row.get("原始来源标题"))
-    if not title:
-        return ""
-    hook_terms: list[str] = []
-    if any(term in title for term in ["Codex", "Obsidian", "PPT", "Mx-Shell", "Skill", "Claude", "Agent", "MIRA"]):
-        hook_terms.append("工具组合")
-    if any(term in title for term in ["知识库", "可编辑", "一键", "简单", "无需", "开放公测", "联动", "搭建"]):
-        hook_terms.append("结果承诺")
-    if any(term in title for term in ["教程", "实战", "手把手", "5步", "必备"]):
-        hook_terms.append("学习入口")
-    label = " / ".join(hook_terms) if hook_terms else "来源表达"
-    return f"{label}：{title}"
-
-
 def sanitize_visible_language(row: dict[str, str]) -> dict[str, str]:
     out = dict(row)
     fields = [
@@ -681,21 +634,6 @@ def normalize_decision(raw: dict[str, Any], index: int, source: dict[str, Any]) 
     decision["global_rank_id"] = f"ar020d_rank_{index:03d}_{decision['global_rank_hash'][:12]}"
     decision["persona_style_role"] = "style_reference_only_not_source_evidence"
     return decision
-
-
-def load_text(path: Path) -> str:
-    if not path.exists():
-        raise FileNotFoundError(f"Missing required Skill file: {path}")
-    return path.read_text(encoding="utf-8")
-
-
-def strip_yaml_frontmatter(text: str) -> str:
-    if not text.startswith("---"):
-        return text
-    parts = text.split("---", 2)
-    if len(parts) == 3:
-        return parts[2].lstrip()
-    return text
 
 
 def editorial_decision_output_schema() -> dict[str, Any]:
@@ -1351,34 +1289,6 @@ def apply_final_stage2_invariants(rows: list[dict[str, str]]) -> list[dict[str, 
             )
         final_rows.append(out)
     return final_rows  # type: ignore[return-value]
-
-
-def write_report(
-    path: Path,
-    rows: list[dict[str, str]],
-    input_path: Path,
-    output_path: Path,
-    engine: str,
-    engine_meta: dict[str, Any] | None = None,
-) -> None:
-    counts: dict[str, int] = {}
-    for row in rows:
-        counts[row.get("候选状态", "")] = counts.get(row.get("候选状态", ""), 0) + 1
-    payload = {
-        "ok": True,
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
-        "skill": "ai-account-editorial-director",
-        "skill_dir": str(SKILL_DIR),
-        "skill_reference": str(SKILL_REFERENCE),
-        "input": str(input_path),
-        "output": str(output_path),
-        "engine": engine,
-        "engine_meta": engine_meta or {},
-        "rows": len(rows),
-        "candidate_status_counts": counts,
-        "fields_added": EXTRA_FIELDS,
-    }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def main() -> int:

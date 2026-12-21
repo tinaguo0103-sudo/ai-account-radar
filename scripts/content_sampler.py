@@ -220,17 +220,6 @@ def fetch_text(url: str) -> tuple[str, str]:
         return "", f"failed:{exc.__class__.__name__}"
 
 
-def fetch_json(url: str) -> tuple[dict[str, Any] | None, str, str]:
-    text, status = fetch_text(url)
-    if status != "ok":
-        return None, status, ""
-    try:
-        return json.loads(text), "ok", ""
-    except json.JSONDecodeError as exc:
-        preview = normalize_space(text)[:500]
-        return None, f"failed:JSONDecodeError line={exc.lineno} col={exc.colno} msg={exc.msg}", preview
-
-
 class AIHOTParseError(ValueError):
     pass
 
@@ -1010,16 +999,6 @@ def is_douyin_shallow_item(item: ContentItem) -> bool:
 
 def forbidden_title_hits(text: str) -> list[str]:
     return [term for term in FORBIDDEN_VISIBLE_TERMS if term and term in (text or "")]
-
-
-def visible_title_is_usable(title: str, item: ContentItem) -> bool:
-    if not title or forbidden_title_hits(title):
-        return False
-    anchor = extract_event_anchor(item)
-    source = specific_event_title(item)
-    if anchor and anchor[:4] not in title and source[:4] not in title:
-        return False
-    return True
 
 
 def specific_event_title(item: ContentItem) -> str:
@@ -2049,14 +2028,6 @@ def assign_today_priority(topics: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return topics
 
 
-def assign_publish_metadata(topics: list[dict[str, Any]], item_by_fp: dict[str, ContentItem]) -> list[dict[str, Any]]:
-    for topic in topics:
-        item = item_by_fp.get(topic.get("内容指纹", ""))
-        if item:
-            ensure_publish_metadata(topic, item)
-    return topics
-
-
 def title_generation_rule(item: ContentItem, scene: str) -> str:
     if item.source_type == "AIHOT热点":
         return hotspot_angle(item, scene).get("标题规则", "aihot_unknown")
@@ -2372,11 +2343,6 @@ def content_item_from_row(row: dict[str, Any]) -> ContentItem:
         parse_hint=cell_text(row.get("解析说明")),
         source_provenance=source_provenance_rows(row.get("source_provenance")),
     )
-
-
-def load_content_items_from_csv(path: Path) -> list[ContentItem]:
-    with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        return [content_item_from_row(row) for row in csv.DictReader(handle)]
 
 
 def is_full_text_item(item: ContentItem) -> str:

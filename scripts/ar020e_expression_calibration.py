@@ -15,6 +15,7 @@ from typing import Any
 
 import editorial_expression_policy as expression_policy
 import editorial_skill_runner as runner
+from artifact_io import sha256_file
 
 
 REQUIRED_HUMAN_CHECKS = (
@@ -32,14 +33,6 @@ TASK_CARD_TERMS = ("验收", "状态机", "工作单", "流程门槛", "返修",
 
 def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def dossier_paths(root: Path) -> dict[int, Path]:

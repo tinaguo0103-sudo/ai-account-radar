@@ -116,6 +116,7 @@ class PerTopicVoiceRuntimeTest(unittest.TestCase):
             ][index % 3]
             content.append({
                 "item_id": identity,
+                "source": "douyin",
                 "source_url": f"https://www.douyin.com/video/{9000 + index}",
                 "source_title": title,
                 "source_summary": "QA-private exact same-run source summary",
@@ -136,7 +137,7 @@ class PerTopicVoiceRuntimeTest(unittest.TestCase):
             "status": "completed",
             "content_items": content,
             "candidates": candidates,
-            "source_runs": [{"source": "QA-private", "status": "completed", "item_count": count}],
+            "source_runs": [{"source": "douyin", "status": "completed", "item_count": count}],
         })
         return path
 

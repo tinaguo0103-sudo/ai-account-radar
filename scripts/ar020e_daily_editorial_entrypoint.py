@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
+from artifact_io import sha256_file
 from skill_release_manifest import verify_skill_release_manifest
 
 
@@ -28,14 +28,6 @@ STAGES = (
     "prepare-stage1", "validate-stage1", "prepare-ranking", "validate-ranking",
     "prepare-stage2", "validate-stage2", "finalize",
 )
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def csv_count(path: Path) -> int:

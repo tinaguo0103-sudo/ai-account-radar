@@ -11,13 +11,13 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+from artifact_io import atomic_write_bytes
 from collection_process import STEP_TIMEOUT, install_termination_handler, run_collection
 from douyin_video_understanding import (
     apply_policy_decisions,
@@ -119,20 +119,7 @@ def atomic_json(path: Path, payload: Any) -> None:
         if path.read_bytes() == encoded:
             return
         raise ProducerError("producer_artifact_conflict")
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        Path(name).unlink(missing_ok=True)
+    atomic_write_bytes(path, encoded)
     if path.read_bytes() != encoded:
         raise ProducerError("producer_artifact_readback_unknown")
 

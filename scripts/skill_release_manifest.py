@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from artifact_io import sha256_file
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST_PATH = ROOT / "config" / "ai_account_editorial_director_release_manifest.json"
@@ -17,14 +19,6 @@ DEFAULT_GLOBAL_SKILL_DIR = Path.home() / ".codex" / "skills" / "ai-account-edito
 DEFAULT_GIT_ROOT = ROOT
 SOURCE_SKILL_PREFIX = "skills/ai-account-editorial-director"
 FULL_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def discover_repo_managed_files(skill_dir: Path) -> list[str]:

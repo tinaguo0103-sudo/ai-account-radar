@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -274,26 +274,3 @@ def assert_claim_trace(text: str, evidence: list[str], known_ids: set[str], *, h
         raise ContractError("Editorial claim uses unknown evidence IDs")
     if any(term in str(text or "") for term in MATERIAL_CONCEPTS) and not used and not hypothesis:
         raise ContractError("Strong content concept lacks source/research evidence IDs")
-
-
-def cache_ttl_hours(source_type: str) -> int:
-    normalized = str(source_type or "").lower()
-    if any(term in normalized for term in ["news", "event", "\u65b0\u95fb", "\u70ed\u70b9"]):
-        return 24
-    if any(term in normalized for term in ["product", "update", "tool", "\u4ea7\u54c1", "\u66f4\u65b0", "\u5de5\u5177"]):
-        return 72
-    return 24 * 7
-
-
-def cache_valid(dossier: dict[str, Any], *, source_hash: str, now: datetime | None = None) -> bool:
-    if dossier.get("source_content_hash") != source_hash:
-        return False
-    try:
-        completed = datetime.fromisoformat(str(dossier.get("completed_at")).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return False
-    current = now or datetime.now(timezone.utc)
-    if completed.tzinfo is None:
-        completed = completed.replace(tzinfo=timezone.utc)
-    age_hours = (current - completed).total_seconds() / 3600
-    return 0 <= age_hours <= cache_ttl_hours(str(dossier.get("source_type") or ""))

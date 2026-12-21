@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from artifact_io import sha256_file as file_sha256
+
 
 RUN_ID_RE = re.compile(r"^run_(\d{8})_(\d{6})(?:_ar040_devproof)?$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -29,14 +31,6 @@ def canonical_json(value: Any) -> str:
 
 def hash_json(value: Any) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
-
-
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def parse_run_id(run_id: str) -> str:

@@ -5,11 +5,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
-import tempfile
 from pathlib import Path
 from typing import Any
+
+from artifact_io import atomic_write_bytes
 
 ALLOWED_DISCOVERY = {"configured_account", "recommendation", "dynamic_search"}
 ALLOWED_REASONS = {"title_value", "engagement_relative", "exploration"}
@@ -219,21 +219,7 @@ def atomic_no_churn_write(path: Path, payload: dict[str, Any]) -> str:
             return "noop"
         raise VideoUnderstandingError("understanding_package_conflict")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(name, path)
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    atomic_write_bytes(path, encoded)
     if path.read_bytes() != encoded:
         raise VideoUnderstandingError("understanding_package_readback_unknown")
     return "created"

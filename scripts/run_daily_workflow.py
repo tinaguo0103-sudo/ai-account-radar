@@ -1506,64 +1506,6 @@ def first_context_value(rows: list[dict[str, Any]], *keys: str) -> Any:
     return None
 
 
-def compact_video_understanding(package: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not package or package.get("status") not in {"completed", "completed_with_failures"}:
-        return None
-    representatives = package.get("representative_packages")
-    if isinstance(representatives, list):
-        return {
-            "status": package.get("status"),
-            "run_id": package.get("run_id"),
-            "source_url": package.get("source_url"),
-            "cluster_synthesis": package.get("cluster_synthesis") or {},
-            "visual_reading": {
-                "direct_view_required": True,
-                "same_run_only": True,
-                "source_text_context": ["asr_supplement", "screen_facts"],
-                "observations_must_be_separated_from_interpretation": True,
-            },
-            "representative_sources": [
-                compact_video_understanding(row)
-                for row in representatives
-                if isinstance(row, dict)
-            ],
-        }
-    asr = package.get("asr") if isinstance(package.get("asr"), dict) else {}
-    screen_rows = package.get("screen_facts")
-    if not isinstance(screen_rows, list):
-        screen_rows = package.get("screen_text")
-    if not isinstance(screen_rows, list):
-        screen_rows = []
-    keyframes = package.get("keyframes")
-    if not isinstance(keyframes, list):
-        keyframes = []
-    return {
-        "status": package.get("status"),
-        "run_id": package.get("run_id"),
-        "source_url": package.get("source_url"),
-        "caption_timeline": package.get("caption_timeline") or [],
-        "asr_supplement": asr.get("text") or package.get("asr_supplement") or None,
-        "screen_facts": [
-            {
-                key: row.get(key)
-                for key in ("kind", "value", "text", "time_second", "start", "verified")
-                if row.get(key) is not None
-            }
-            for row in screen_rows
-            if isinstance(row, dict)
-        ],
-        "keyframes": [
-            {
-                key: row.get(key)
-                for key in ("time_second", "start", "path", "sha256")
-                if row.get(key) is not None
-            }
-            for row in keyframes
-            if isinstance(row, dict)
-        ],
-    }
-
-
 def compact_video_evidence(package: dict[str, Any] | None) -> dict[str, Any] | None:
     """Expose same-run observations as evidence, never as a writing outline."""
     if not package or package.get("status") not in {

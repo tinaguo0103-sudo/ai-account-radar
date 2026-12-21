@@ -55,16 +55,6 @@ class VideoCandidate:
     raw_payload_path: str
 
 
-def first_url(value: Any) -> str:
-    if isinstance(value, dict):
-        urls = value.get("url_list")
-        if isinstance(urls, list) and urls:
-            return str(urls[0])
-    if isinstance(value, list) and value:
-        return str(value[0])
-    return str(value or "")
-
-
 def extract_item(raw_path: Path) -> dict[str, Any] | None:
     data = json.loads(raw_path.read_text(encoding="utf-8"))
     loader = data.get("loaderData", {})

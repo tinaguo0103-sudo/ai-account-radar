@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** Bounded discovery on the one existing fixed Douyin page. */
 import { writeAtomicJson } from "./atomic_json.mjs";
+import { pageRiskExpression } from "./douyin_page_risk.mjs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,31 +28,6 @@ function parseArgs(argv) {
   }
   if (!out.output) throw new Error("discovery_output_missing");
   return out;
-}
-
-function riskExpression() {
-  return `(() => {
-    const visible = (element) => {
-      const rect = element.getBoundingClientRect();
-      const style = getComputedStyle(element);
-      return rect.width > 2 && rect.height > 2 && style.visibility !== 'hidden'
-        && style.display !== 'none';
-    };
-    const frames = [...document.querySelectorAll('iframe')].filter((frame) =>
-      /rc-verifycenter|rmc-nocaptcha|captcha|verify/i.test(frame.src || '') && visible(frame));
-    const body = document.body?.innerText || '';
-    const verificationText = /(验证码|滑块验证|安全验证|短信验证)/.test(body);
-    const loginButton = [...document.querySelectorAll('button,a')].some((element) =>
-      visible(element) && /^(登录|立即登录)$/.test((element.textContent || '').trim()));
-    return JSON.stringify({
-      clear: frames.length === 0 && !verificationText && !loginButton,
-      frame_count: frames.length,
-      verification_text: verificationText,
-      login_button: loginButton,
-      url: location.href,
-      title: document.title,
-    });
-  })()`;
 }
 
 function decodeEvaluation(result) {
@@ -338,7 +314,7 @@ async function main() {
   });
   const risk = async (stage) => {
     const state = decodeEvaluation(await session.send("Runtime.evaluate", {
-      expression: riskExpression(), returnByValue: true,
+      expression: pageRiskExpression({ includePageInfo: true }), returnByValue: true,
     }));
     if (!state.clear) throw new Error(`discovery_risk_detected:${stage}`);
   };
