@@ -80,10 +80,13 @@ def start_container(name: str) -> subprocess.CompletedProcess:
     return run(["docker", "start", name])
 
 
+def target_port(base_url: str) -> int:
+    return urllib.parse.urlparse(base_url).port or 4000
+
+
 def create_container(name: str, image: str, base_url: str, data_dir: Path, auth_code: str) -> subprocess.CompletedProcess:
     data_dir.mkdir(parents=True, exist_ok=True)
-    parsed = urllib.parse.urlparse(base_url)
-    host_port = parsed.port or 4000
+    host_port = target_port(base_url)
     return run([
         "docker",
         "run",
@@ -131,9 +134,10 @@ def main() -> int:
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--no-create", action="store_true", help="Only start an existing container; do not create a new one.")
     args = parser.parse_args()
+    host_port = target_port(args.base_url)
 
     if service_ready(args.base_url):
-        contract = wewe_runtime_contract.verify_container(args.container_name)
+        contract = wewe_runtime_contract.verify_container(args.container_name, host_port=host_port)
         if not contract.get("ok"):
             print(json.dumps({**contract, "base_url": args.base_url, "provider_ready": True}, ensure_ascii=False))
             return 4
@@ -149,7 +153,7 @@ def main() -> int:
         return 1
 
     if container_exists(args.container_name):
-        contract = wewe_runtime_contract.verify_container(args.container_name)
+        contract = wewe_runtime_contract.verify_container(args.container_name, host_port=host_port)
         if not contract.get("ok"):
             print(json.dumps(contract, ensure_ascii=False), file=sys.stderr)
             return 4

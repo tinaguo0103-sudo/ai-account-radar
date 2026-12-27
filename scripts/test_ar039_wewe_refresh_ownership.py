@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -23,8 +25,11 @@ class WeWeRefreshOwnershipTests(unittest.TestCase):
     def image_payload(self):
         return {"Config": {"Labels": dict(contract.REQUIRED_LABELS), "Env": ["DATABASE_TYPE=sqlite"]}}
 
-    def container_payload(self):
-        return {"Config": {"Image": contract.IMAGE, "Labels": dict(contract.REQUIRED_LABELS), "Env": ["DATABASE_TYPE=sqlite"]}}
+    def container_payload(self, ip="127.0.0.1", port="4000"):
+        return {
+            "Config": {"Image": contract.IMAGE, "Labels": dict(contract.REQUIRED_LABELS), "Env": ["DATABASE_TYPE=sqlite"]},
+            "HostConfig": {"PortBindings": {"4000/tcp": [{"HostIp": ip, "HostPort": port}]}},
+        }
 
     def test_project_image_has_scheduler_disabled_contract(self):
         result = contract.verify_image(runner=lambda command: completed(self.image_payload()))
@@ -40,6 +45,50 @@ class WeWeRefreshOwnershipTests(unittest.TestCase):
         self.assertTrue(contract.verify_container("provider", runner=lambda command: completed(self.container_payload()))["ok"])
         payload = self.container_payload(); payload["Config"]["Labels"] = {}
         self.assertEqual(contract.verify_container("provider", runner=lambda command: completed(payload))["status"], "internal_scheduler_not_disabled")
+
+    def test_missing_or_mixed_bindings_are_rejected(self):
+        payload = self.container_payload()
+        bindings = payload["HostConfig"]["PortBindings"]["4000/tcp"]
+        bindings.append({"HostIp": "0.0.0.0", "HostPort": "4000"})
+        self.assertFalse(contract.verify_container("provider", runner=lambda command: completed(payload))["ok"])
+        del payload["HostConfig"]
+        self.assertFalse(contract.verify_container("provider", runner=lambda command: completed(payload))["ok"])
+
+    def run_existing_container(self, payload, ready=False):
+        argv = ["start_wewe_rss.py", "--container-name", "provider", "--base-url", "http://localhost:8400"]
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(sys, "stderr", new_callable=StringIO) as stderr,
+            mock.patch.object(sys, "stdout", new_callable=StringIO) as stdout,
+            mock.patch.object(start_wewe_rss, "service_ready", return_value=ready),
+            mock.patch.object(start_wewe_rss, "start_docker_desktop", return_value=True),
+            mock.patch.object(start_wewe_rss, "container_exists", return_value=True),
+            mock.patch.object(start_wewe_rss, "container_running", return_value=False),
+            mock.patch.object(start_wewe_rss, "wait_ready", return_value=True),
+            mock.patch.object(subprocess, "run", return_value=completed(payload)) as run,
+        ):
+            code = start_wewe_rss.main()
+        return code, json.loads(stderr.getvalue() or stdout.getvalue()), [call.args[0] for call in run.call_args_list]
+
+    def test_unsafe_or_wrong_port_container_never_starts(self):
+        for ip, port in [("0.0.0.0", "8400"), ("", "8400"), ("192.168.1.2", "8400"), ("127.0.0.1", "4000")]:
+            with self.subTest(ip=ip, port=port):
+                code, result, commands = self.run_existing_container(self.container_payload(ip, port))
+                self.assertEqual(code, 4)
+                self.assertEqual(commands, [["docker", "container", "inspect", "provider"]])
+                self.assertIn("重建", result["note"])
+                self.assertIn("127.0.0.1:8400:4000", result["note"])
+
+    def test_matching_loopback_container_starts(self):
+        code, result, commands = self.run_existing_container(self.container_payload(port="8400"))
+        self.assertEqual(code, 0)
+        self.assertTrue(result["ok"])
+        self.assertEqual(commands, [["docker", "container", "inspect", "provider"], ["docker", "start", "provider"]])
+
+    def test_ready_container_must_match_requested_port(self):
+        code, result, _ = self.run_existing_container(self.container_payload(port="4000"), ready=True)
+        self.assertEqual(code, 4)
+        self.assertFalse(result["ok"])
 
     def test_create_command_publishes_only_on_loopback(self):
         with tempfile.TemporaryDirectory() as data_dir, mock.patch.object(start_wewe_rss, "run") as run:
