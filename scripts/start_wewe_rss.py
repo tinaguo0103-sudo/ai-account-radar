@@ -97,7 +97,7 @@ def create_container(name: str, image: str, base_url: str, data_dir: Path, auth_
         "--label",
         f"ai-account-radar.wewe-upstream-commit={wewe_runtime_contract.UPSTREAM_COMMIT}",
         "-p",
-        f"{host_port}:4000",
+        f"127.0.0.1:{host_port}:4000",
         "-e",
         "DATABASE_TYPE=sqlite",
         "-e",

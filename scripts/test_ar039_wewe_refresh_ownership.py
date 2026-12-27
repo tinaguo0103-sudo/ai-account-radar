@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -39,6 +40,14 @@ class WeWeRefreshOwnershipTests(unittest.TestCase):
         self.assertTrue(contract.verify_container("provider", runner=lambda command: completed(self.container_payload()))["ok"])
         payload = self.container_payload(); payload["Config"]["Labels"] = {}
         self.assertEqual(contract.verify_container("provider", runner=lambda command: completed(payload))["status"], "internal_scheduler_not_disabled")
+
+    def test_create_command_publishes_only_on_loopback(self):
+        with tempfile.TemporaryDirectory() as data_dir, mock.patch.object(start_wewe_rss, "run") as run:
+            for url, port in [(start_wewe_rss.DEFAULT_BASE_URL, 4000), ("http://localhost:8400", 8400)]:
+                with self.subTest(url=url):
+                    start_wewe_rss.create_container("provider", contract.IMAGE, url, Path(data_dir), "secret")
+                    command = run.call_args.args[0]
+                    self.assertEqual(command[command.index("-p") + 1], f"127.0.0.1:{port}:4000")
 
     def test_create_command_has_owner_labels_and_no_cron(self):
         with mock.patch.object(start_wewe_rss, "run", return_value=subprocess.CompletedProcess([], 0, "id", "")) as run:

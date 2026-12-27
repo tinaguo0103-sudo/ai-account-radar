@@ -680,6 +680,11 @@ class VisibleClosureTests(unittest.TestCase):
         self.assertEqual(sample["austin_rewrite_reason"], "")
         self.assertEqual(sample["title_thinking"], "This must remain title thinking only")
 
+    def test_visible_expected_snapshot_uses_proposition_and_preserves_fields(self) -> None:
+        row = self.fields("旧标题", "https://example.com/article")
+        actual = visible_closure.expected_staging_rows_from_original([{**row, "选题命题": "新命题"}], "[TEST] ")
+        self.assertEqual(actual, [{**row, "选题标题": "[TEST] 新命题"}])
+
     def test_visible_expected_snapshot_fails_when_proposition_owner_is_missing(self) -> None:
         row = self.fields("Legacy title", "https://example.com/article")
         row.update({"选题命题": "", "我的选题标题": "Legacy title", "我的切入": "Natural angle"})
